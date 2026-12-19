@@ -1,0 +1,579 @@
+<!DOCTYPE html>
+<html lang="ru" data-theme="oled">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover" />
+  <meta name="theme-color" content="#0B0D12" />
+  <meta name="color-scheme" content="dark" />
+  <meta name="format-detection" content="telephone=no" />
+  <meta name="mobile-web-app-capable" content="yes" />
+  <meta name="description" content="DualForge AI — автономная мобильная студия разработки Android APK" />
+  <title>DualForge AI</title>
+
+  <!-- ПЕРВЫЙ скрипт в документе: перехватчик ошибок и красный диагностический баннер -->
+  <script>
+  (function () {
+    'use strict';
+    var MAX_BLOCKS = 5;
+    var HOST_ID = 'dfErrorBanner';
+
+    function mask(text) {
+      return String(text == null ? '' : text)
+        .replace(/sk-[A-Za-z0-9_\-]{6,}/g, 'sk-***')
+        .replace(/ghp_[A-Za-z0-9]{6,}/g, 'ghp_***')
+        .replace(/github_pat_[A-Za-z0-9_]{6,}/g, 'github_pat_***')
+        .replace(/(Bearer\s+)[A-Za-z0-9._\-]{8,}/gi, '$1***');
+    }
+
+    function host() {
+      var el = document.getElementById(HOST_ID);
+      if (el) return el;
+      el = document.createElement('div');
+      el.id = HOST_ID;
+      el.setAttribute('role', 'alert');
+      el.setAttribute('aria-live', 'assertive');
+      el.style.cssText = [
+        'position:fixed', 'left:0', 'right:0', 'top:0', 'z-index:2147483000',
+        'display:flex', 'flex-direction:column', 'gap:6px',
+        'padding:calc(8px + env(safe-area-inset-top,0px)) 8px 8px',
+        'background:#2A0708', 'border-bottom:2px solid #FF453A',
+        'font:500 12px/1.35 ui-monospace,SFMono-Regular,Menlo,Consolas,monospace',
+        'color:#FFE9E8', 'max-height:60vh', 'overflow-y:auto',
+        'box-shadow:0 10px 30px rgba(0,0,0,.6)', 'backdrop-filter:blur(4px)'
+      ].join(';');
+      (document.body || document.documentElement).appendChild(el);
+      return el;
+    }
+
+    function render(kind, message, meta) {
+      try {
+        var box = host();
+        var block = document.createElement('div');
+        var title = document.createElement('div');
+        title.style.cssText = 'font-weight:700;color:#FF453A;letter-spacing:.02em;text-transform:uppercase';
+        title.textContent = 'DualForge · ' + kind;
+        var body = document.createElement('div');
+        body.style.cssText = 'white-space:pre-wrap;word-break:break-word;max-height:140px;overflow:auto';
+        body.textContent = mask(message);
+        var tail = document.createElement('div');
+        tail.style.cssText = 'color:#FFA8A3;opacity:.85;font-size:11px;word-break:break-all';
+        tail.textContent = mask(meta || '');
+        block.appendChild(title);
+        block.appendChild(body);
+        if (meta) block.appendChild(tail);
+        box.appendChild(block);
+        while (box.childNodes.length > MAX_BLOCKS) box.removeChild(box.firstChild);
+        box.scrollTop = box.scrollHeight;
+        window.__DF_ERRORS__ = window.__DF_ERRORS__ || [];
+        window.__DF_ERRORS__.push({ kind: kind, message: mask(message), meta: mask(meta), at: Date.now() });
+      } catch (_) {
+        /* баннер не должен сам ронять приложение */
+      }
+    }
+
+    window.__DF_ERRORS__ = [];
+    window.DFReportError = render;
+    window.DFClearErrors = function () {
+      var el = document.getElementById(HOST_ID);
+      if (el && el.parentNode) el.parentNode.removeChild(el);
+      window.__DF_ERRORS__ = [];
+    };
+
+    window.onerror = function (message, source, line, col, error) {
+      render('error', (error && (error.stack || error.message)) || message, (source || '') + ':' + line + ':' + col);
+      return false;
+    };
+
+    window.addEventListener('unhandledrejection', function (event) {
+      var reason = event.reason;
+      var text = reason && (reason.stack || reason.message) ? (reason.stack || reason.message) : String(reason);
+      render('rejection', text, 'unhandledrejection');
+    });
+
+    window.addEventListener('error', function (event) {
+      var target = event.target;
+      if (target && target !== window && (target.src || target.href)) {
+        render('resource', 'Не загружен ресурс: ' + (target.src || target.href), target.tagName || 'resource');
+      }
+    }, true);
+  })();
+  </script>
+
+  <link rel="stylesheet" href="./styles.css" />
+</head>
+
+<body data-room="theorist" data-mode="duo" data-view="chat">
+
+  <!-- ШАПКА -->
+  <header class="app-header" id="appHeader">
+    <button class="hdr-btn" id="btnDrawer" type="button" aria-label="Открыть меню" aria-controls="drawer" aria-expanded="false">
+      <span aria-hidden="true">☰</span>
+    </button>
+
+    <div class="hdr-title">
+      <span class="hdr-name">DualForge<span class="hdr-name__accent">AI</span></span>
+      <span class="hdr-sub" id="projectSub">проект не выбран</span>
+    </div>
+
+    <div class="hdr-actions">
+      <button class="hdr-btn" id="btnMemory" type="button" aria-label="Память проекта">🧠</button>
+      <button class="hdr-btn" id="btnPages" type="button" aria-label="Живая ссылка GitHub Pages">🌐</button>
+      <button class="hdr-btn" id="btnCompact" type="button" aria-label="Сжать чат">🧹</button>
+    </div>
+  </header>
+
+  <!-- ПЕРЕКЛЮЧАТЕЛЬ КОМНАТ -->
+  <div class="room-switch" id="roomSwitch">
+    <div class="room-tabs" role="tablist" aria-label="Комнаты чата">
+      <button class="room-tab is-active" type="button" role="tab" data-room="theorist" aria-selected="true">
+        <span class="room-tab__name">Теоретик</span>
+        <span class="room-tab__sub">идеи · ТЗ</span>
+      </button>
+      <button class="room-tab" type="button" role="tab" data-room="technician" aria-selected="false">
+        <span class="room-tab__name">Техник</span>
+        <span class="room-tab__sub">код · архитектура</span>
+      </button>
+    </div>
+
+    <label class="mode-toggle" for="directMode">
+      <span class="mode-toggle__label">Прямой режим</span>
+      <input type="checkbox" id="directMode" role="switch" aria-checked="false" />
+      <span class="mode-toggle__track" aria-hidden="true"><span class="mode-toggle__knob"></span></span>
+    </label>
+  </div>
+
+  <!-- ЛЕНТА ЧАТА -->
+  <main class="chat-feed" id="chatFeed" role="log" aria-live="polite" aria-label="Лента чата">
+
+    <article class="room-card room-card--theorist only-theorist">
+      <header class="room-card__head">
+        <span class="room-card__badge">Теоретик</span>
+        <h2 class="room-card__title">Идеи и формирование ТЗ</h2>
+      </header>
+      <p class="room-card__text">Здесь собирается смысл продукта: цель, экраны, данные, ограничения. Итог комнаты — техзадание, которое Техник превращает в файлы.</p>
+      <ul class="room-card__list">
+        <li>опиши задачу одной фразой — получишь структуру разделов;</li>
+        <li>спорные места помечаются вопросами, а не догадками;</li>
+        <li>готовое ТЗ уходит в комнату Техника вместе с проектом.</li>
+      </ul>
+    </article>
+
+    <article class="room-card room-card--technician only-technician">
+      <header class="room-card__head">
+        <span class="room-card__badge">Техник</span>
+        <h2 class="room-card__title">Код и архитектура</h2>
+      </header>
+      <p class="room-card__text">Здесь рождаются модули ES6+, правки файлов, коммиты в GitHub и сборка APK. Каждый ответ — готовый код без заглушек.</p>
+      <ul class="room-card__list">
+        <li>файлы выдаются целиком, с сохранением контрактов между модулями;</li>
+        <li>перед коммитом создаётся снапшот (до 50 версий на проект);</li>
+        <li>ошибки сборки лечатся в разделе «Доктор».</li>
+      </ul>
+    </article>
+
+    <div class="feed-note" id="feedNote">Черновик проекта пуст. Выбери тариф, вставь ключ шлюза в разделе «Ключи» — и отправь первый запрос.</div>
+  </main>
+
+  <!-- ЗОНА ВВОДА -->
+  <section class="composer" id="composer" aria-label="Зона ввода">
+    <div class="tariff-bar" id="tariffBar" role="radiogroup" aria-label="Тариф">
+      <button class="tariff" type="button" role="radio" aria-checked="false" data-tariff="econom">
+        <span class="tariff__name">Эконом</span>
+        <span class="tariff__hint">mini</span>
+      </button>
+      <button class="tariff is-active" type="button" role="radio" aria-checked="true" data-tariff="expert">
+        <span class="tariff__name">Знаток</span>
+        <span class="tariff__hint">base</span>
+      </button>
+      <button class="tariff" type="button" role="radio" aria-checked="false" data-tariff="pro">
+        <span class="tariff__name">Профи</span>
+        <span class="tariff__hint">pro</span>
+      </button>
+      <button class="tariff" type="button" role="radio" aria-checked="false" data-tariff="master">
+        <span class="tariff__name">Мастер</span>
+        <span class="tariff__hint">opus</span>
+      </button>
+    </div>
+
+    <div class="price-forecast" id="priceForecast" aria-live="off">
+      <span class="price-forecast__model">модель: gpt-4o-mini</span>
+      <span class="price-forecast__dot">·</span>
+      <span class="price-forecast__tokens">~0 / 700 ток</span>
+      <span class="price-forecast__dot">·</span>
+      <span class="price-forecast__rub">≈ 0,00 ₽</span>
+    </div>
+
+    <div class="input-wrap" id="inputWrap">
+      <textarea id="promptInput" class="prompt-input" rows="1" placeholder="Опиши задачу или вставь код…"
+                autocomplete="off" autocapitalize="sentences" spellcheck="false" enterkeyhint="send"></textarea>
+      <button class="expand-btn" id="btnExpand" type="button" aria-label="Развернуть поле на весь экран" aria-pressed="false">⤢</button>
+    </div>
+
+    <div class="composer-actions">
+      <button class="ghost-btn" id="btnFiles" type="button" aria-label="Прикрепить файлы">+ Файлы</button>
+      <div class="meter" id="tokenMeter" title="Расход текущей сессии">
+        <span id="meterTokens">0 ток</span>
+        <span class="meter__sep">·</span>
+        <span id="meterRub">0,00 ₽</span>
+      </div>
+      <button class="send-btn" id="btnSend" type="button">Отправить</button>
+      <button class="stop-btn" id="btnStop" type="button" hidden>Стоп</button>
+    </div>
+  </section>
+
+  <!-- НИЖНЯЯ НАВИГАЦИЯ -->
+  <nav class="tabbar" id="tabbar" role="tablist" aria-label="Разделы приложения">
+    <button class="tab is-active" type="button" role="tab" data-view="chat" aria-selected="true">
+      <span class="tab__icon" aria-hidden="true">💬</span><span class="tab__label">Чат</span>
+    </button>
+    <button class="tab" type="button" role="tab" data-view="doctor" aria-selected="false">
+      <span class="tab__icon" aria-hidden="true">🩺</span><span class="tab__label">Доктор</span>
+    </button>
+    <button class="tab" type="button" role="tab" data-view="files" aria-selected="false">
+      <span class="tab__icon" aria-hidden="true">📁</span><span class="tab__label">Файлы</span>
+    </button>
+    <button class="tab" type="button" role="tab" data-view="keys" aria-selected="false">
+      <span class="tab__icon" aria-hidden="true">🔑</span><span class="tab__label">Ключи</span>
+    </button>
+    <button class="tab" type="button" role="tab" data-view="projects" aria-selected="false">
+      <span class="tab__icon" aria-hidden="true">🧱</span><span class="tab__label">Проекты</span>
+    </button>
+  </nav>
+
+  <!-- ВЫДВИЖНОЕ МЕНЮ -->
+  <div class="scrim" id="drawerScrim" hidden></div>
+  <aside class="drawer" id="drawer" aria-hidden="true" aria-label="Боковое меню">
+    <div class="drawer__head">
+      <span class="drawer__logo">DualForge<span class="hdr-name__accent">AI</span></span>
+      <button class="hdr-btn" id="btnDrawerClose" type="button" aria-label="Закрыть меню">✕</button>
+    </div>
+    <nav class="drawer__nav">
+      <button class="drawer__item" type="button" data-drawer="projects">🧱 Проекты и репозитории</button>
+      <button class="drawer__item" type="button" data-drawer="keys">🔑 Шлюзы и GitHub-токены</button>
+      <button class="drawer__item" type="button" data-drawer="pult">🎛 Пульт ИИ</button>
+      <button class="drawer__item" type="button" data-drawer="snapshots">🕓 История версий</button>
+      <button class="drawer__item" type="button" data-drawer="doctor">🩺 Доктор ошибок</button>
+      <button class="drawer__item" type="button" data-drawer="about">ℹ️ О сборке</button>
+    </nav>
+    <footer class="drawer__foot">
+      <span id="drawerVersion">DualForge AI · этап 1</span>
+    </footer>
+  </aside>
+
+  <!-- КОНТЕЙНЕР МОДАЛЬНЫХ ОКОН -->
+  <div class="modal-root" id="modalRoot" hidden>
+    <div class="modal-scrim" data-modal-close></div>
+    <section class="modal-sheet" role="dialog" aria-modal="true" aria-labelledby="modalTitle">
+      <header class="modal-head">
+        <h2 class="modal-title" id="modalTitle">Заголовок</h2>
+        <button class="hdr-btn" id="btnModalClose" type="button" aria-label="Закрыть" data-modal-close>✕</button>
+      </header>
+      <div class="modal-body" id="modalBody"></div>
+      <footer class="modal-foot" id="modalFoot" hidden></footer>
+    </section>
+  </div>
+
+  <div class="toast-host" id="toastHost" aria-live="polite"></div>
+
+  <input type="file" id="filePicker" hidden multiple
+         accept=".js,.mjs,.css,.html,.json,.md,.txt,.ts,.java,.kt,.xml,.gradle,.yml,.yaml,.svg,.png,.jpg,.jpeg,.webp,.zip" />
+
+  <noscript>
+    <div class="noscript">DualForge AI требует включённого JavaScript.</div>
+  </noscript>
+
+  <script>
+  /* UI-шелл этапа 1: только презентационное состояние. Данные — за модулями этапа 2. */
+  (function () {
+    'use strict';
+
+    var TARIFFS = {
+      econom: { name: 'Эконом', model: 'gpt-4o-mini', priceIn: 0.15, priceOut: 0.60 },
+      expert: { name: 'Знаток', model: 'gpt-4o-mini', priceIn: 0.60, priceOut: 2.40 },
+      pro:    { name: 'Профи',  model: 'gpt-4o',      priceIn: 2.00, priceOut: 8.00 },
+      master: { name: 'Мастер', model: 'claude-opus', priceIn: 12.00, priceOut: 60.00 }
+    };
+    var CONTEXT_TOKENS = 900;
+    var ANSWER_TOKENS = 700;
+
+    var $ = function (id) { return document.getElementById(id); };
+    var rubFmt = new Intl.NumberFormat('ru-RU', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+    var numFmt = new Intl.NumberFormat('ru-RU');
+
+    var state = { tariff: 'expert', room: 'theorist', direct: false, expanded: false, session: { tokens: 0, rub: 0 } };
+
+    function emit(name, detail) {
+      document.dispatchEvent(new CustomEvent(name, { detail: detail }));
+    }
+
+    function toast(text, kind) {
+      var host = $('toastHost');
+      if (!host) return;
+      var el = document.createElement('div');
+      el.className = 'toast' + (kind ? ' toast--' + kind : '');
+      el.textContent = text;
+      host.appendChild(el);
+      setTimeout(function () { el.classList.add('is-out'); }, 2400);
+      setTimeout(function () { if (el.parentNode) el.parentNode.removeChild(el); }, 2900);
+    }
+
+    function openModal(title, bodyHTML, actions) {
+      var root = $('modalRoot');
+      $('modalTitle').textContent = title || '';
+      $('modalBody').innerHTML = bodyHTML || '';
+      var foot = $('modalFoot');
+      foot.innerHTML = '';
+      if (actions && actions.length) {
+        actions.forEach(function (a) {
+          var b = document.createElement('button');
+          b.type = 'button';
+          b.className = a.primary ? 'send-btn' : 'ghost-btn';
+          b.textContent = a.label;
+          b.addEventListener('click', function () { if (typeof a.onClick === 'function') a.onClick(); if (a.close !== false) closeModal(); });
+          foot.appendChild(b);
+        });
+        foot.hidden = false;
+      } else {
+        foot.hidden = true;
+      }
+      root.hidden = false;
+      document.body.classList.add('is-locked');
+    }
+
+    function closeModal() {
+      var root = $('modalRoot');
+      if (!root) return;
+      root.hidden = true;
+      $('modalBody').innerHTML = '';
+      $('modalFoot').innerHTML = '';
+      document.body.classList.remove('is-locked');
+    }
+
+    function openDrawer() {
+      var drawer = $('drawer');
+      $('drawerScrim').hidden = false;
+      drawer.classList.add('is-open');
+      drawer.setAttribute('aria-hidden', 'false');
+      $('btnDrawer').setAttribute('aria-expanded', 'true');
+      document.body.classList.add('is-locked');
+    }
+
+    function closeDrawer() {
+      var drawer = $('drawer');
+      $('drawerScrim').hidden = true;
+      drawer.classList.remove('is-open');
+      drawer.setAttribute('aria-hidden', 'true');
+      $('btnDrawer').setAttribute('aria-expanded', 'false');
+      document.body.classList.remove('is-locked');
+    }
+
+    function setRoom(room) {
+      state.room = room === 'technician' ? 'technician' : 'theorist';
+      document.body.setAttribute('data-room', state.room);
+      $('chatFeed').setAttribute('data-room', state.room);
+      document.querySelectorAll('.room-tab').forEach(function (tab) {
+        var on = tab.getAttribute('data-room') === state.room;
+        tab.classList.toggle('is-active', on);
+        tab.setAttribute('aria-selected', on ? 'true' : 'false');
+      });
+      emit('df:room', { room: state.room });
+    }
+
+    function setTariff(id) {
+      if (!TARIFFS[id]) return;
+      state.tariff = id;
+      document.querySelectorAll('.tariff').forEach(function (btn) {
+        var on = btn.getAttribute('data-tariff') === id;
+        btn.classList.toggle('is-active', on);
+        btn.setAttribute('aria-checked', on ? 'true' : 'false');
+      });
+      refreshForecast();
+      emit('df:tariff', { tariff: id, model: TARIFFS[id].model });
+    }
+
+    function estimateTokens(text) {
+      var chars = (text || '').trim().length;
+      return Math.ceil(chars / 3.3);
+    }
+
+    function refreshForecast() {
+      var t = TARIFFS[state.tariff];
+      var input = $('promptInput');
+      var inTok = estimateTokens(input.value) + CONTEXT_TOKENS;
+      var outTok = ANSWER_TOKENS;
+      var rub = (inTok / 1e6) * t.priceIn + (outTok / 1e6) * t.priceOut;
+      var f = $('priceForecast');
+      f.querySelector('.price-forecast__model').textContent = 'модель: ' + t.model;
+      f.querySelector('.price-forecast__tokens').textContent = '~' + numFmt.format(inTok) + ' / ' + numFmt.format(outTok) + ' ток';
+      f.querySelector('.price-forecast__rub').textContent = '≈ ' + rubFmt.format(rub) + ' ₽';
+    }
+
+    function setMeter(tokens, rub) {
+      state.session.tokens = Number(tokens) || 0;
+      state.session.rub = Number(rub) || 0;
+      $('meterTokens').textContent = numFmt.format(Math.round(state.session.tokens)) + ' ток';
+      $('meterRub').textContent = rubFmt.format(state.session.rub) + ' ₽';
+    }
+
+    function autoGrow() {
+      var input = $('promptInput');
+      input.style.height = 'auto';
+      input.style.height = Math.min(input.scrollHeight, 220) + 'px';
+    }
+
+    function setExpanded(on) {
+      state.expanded = !!on;
+      $('composer').classList.toggle('is-expanded', state.expanded);
+      $('btnExpand').setAttribute('aria-pressed', state.expanded ? 'true' : 'false');
+      $('btnExpand').textContent = state.expanded ? '⤡' : '⤢';
+      autoGrow();
+      if (state.expanded) $('promptInput').focus();
+    }
+
+    function setBusy(on) {
+      $('btnSend').hidden = !!on;
+      $('btnStop').hidden = !on;
+      emit('df:busy', { busy: !!on });
+    }
+
+    document.querySelectorAll('.room-tab').forEach(function (tab) {
+      tab.addEventListener('click', function () { setRoom(tab.getAttribute('data-room')); });
+    });
+
+    document.querySelectorAll('.tariff').forEach(function (btn) {
+      btn.addEventListener('click', function () { setTariff(btn.getAttribute('data-tariff')); });
+    });
+
+    $('directMode').addEventListener('change', function (e) {
+      state.direct = e.target.checked;
+      e.target.setAttribute('aria-checked', state.direct ? 'true' : 'false');
+      document.body.setAttribute('data-mode', state.direct ? 'direct' : 'duo');
+      emit('df:direct', { direct: state.direct });
+    });
+
+    $('btnDrawer').addEventListener('click', openDrawer);
+    $('btnDrawerClose').addEventListener('click', closeDrawer);
+    $('drawerScrim').addEventListener('click', closeDrawer);
+    $('btnModalClose').addEventListener('click', closeModal);
+    $('modalRoot').addEventListener('click', function (e) {
+      if (e.target && e.target.hasAttribute('data-modal-close')) closeModal();
+    });
+
+    $('btnMemory').addEventListener('click', function () { emit('df:action', { action: 'memory' }); });
+    $('btnPages').addEventListener('click', function () { emit('df:action', { action: 'pages' }); });
+    $('btnCompact').addEventListener('click', function () { emit('df:action', { action: 'compact' }); });
+
+    $('btnExpand').addEventListener('click', function () { setExpanded(!state.expanded); });
+
+    $('btnFiles').addEventListener('click', function () {
+      emit('df:action', { action: 'files' });
+      $('filePicker').click();
+    });
+
+    $('filePicker').addEventListener('change', function (e) {
+      var names = Array.prototype.map.call(e.target.files || [], function (f) { return f.name; });
+      if (names.length) toast('Выбрано файлов: ' + names.length);
+      emit('df:files', { names: names });
+      e.target.value = '';
+    });
+
+    $('btnSend').addEventListener('click', function () {
+      emit('df:send', { text: $('promptInput').value, room: state.room, tariff: state.tariff, direct: state.direct });
+    });
+
+    $('btnStop').addEventListener('click', function () {
+      emit('df:stop', {});
+    });
+
+    $('promptInput').addEventListener('input', function () { autoGrow(); refreshForecast(); });
+    $('promptInput').addEventListener('keydown', function (e) {
+      if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) {
+        e.preventDefault();
+        $('btnSend').click();
+      }
+    });
+
+    document.querySelectorAll('.tab').forEach(function (tab) {
+      tab.addEventListener('click', function () {
+        var view = tab.getAttribute('data-view');
+        document.querySelectorAll('.tab').forEach(function (t) {
+          var on = t === tab;
+          t.classList.toggle('is-active', on);
+          t.setAttribute('aria-selected', on ? 'true' : 'false');
+        });
+        document.body.setAttribute('data-view', view);
+        emit('df:navigate', { view: view });
+      });
+    });
+
+    document.querySelectorAll('.drawer__item').forEach(function (item) {
+      item.addEventListener('click', function () {
+        closeDrawer();
+        emit('df:drawer', { target: item.getAttribute('data-drawer') });
+      });
+    });
+
+    document.addEventListener('keydown', function (e) {
+      if (e.key !== 'Escape') return;
+      if (!$('modalRoot').hidden) closeModal();
+      else if ($('drawer').classList.contains('is-open')) closeDrawer();
+    });
+
+    /* Заглушки навигации до подключения модулей этапа 2. */
+    document.addEventListener('df:navigate', function (e) {
+      if (window.DF_APP_READY) return;
+      if (e.detail.view === 'chat') return;
+      var titles = { doctor: 'Доктор', files: 'Файлы', keys: 'Ключи', projects: 'Проекты' };
+      toast('Раздел «' + (titles[e.detail.view] || e.detail.view) + '» подключается модулями этапа 2');
+    });
+
+    document.addEventListener('df:drawer', function (e) {
+      if (window.DF_APP_READY) return;
+      toast('Раздел «' + e.detail.target + '» подключается модулями этапа 2');
+    });
+
+    document.addEventListener('df:action', function (e) {
+      if (window.DF_APP_READY) return;
+      var actions = { memory: 'Память проекта', pages: 'GitHub Pages', compact: 'Сжатие чата', files: 'Прикрепление файлов' };
+      toast((actions[e.detail.action] || e.detail.action) + ': обработчик появится на этапе 2');
+    });
+
+    window.DFUI = {
+      toast: toast,
+      openModal: openModal,
+      closeModal: closeModal,
+      openDrawer: openDrawer,
+      closeDrawer: closeDrawer,
+      setRoom: setRoom,
+      setTariff: setTariff,
+      setMeter: setMeter,
+      setBusy: setBusy,
+      setExpanded: setExpanded,
+      setSubtitle: function (text) { $('projectSub').textContent = text || ''; },
+      getState: function () { return JSON.parse(JSON.stringify(state)); }
+    };
+
+    autoGrow();
+    refreshForecast();
+    setMeter(0, 0);
+  })();
+  </script>
+
+  <script type="module">
+    /* Проверка загрузки инфраструктурных модулей этапа 1. */
+    import * as db from './db.js';
+    import * as net from './net.js';
+
+    window.DF_CORE = { db, net };
+    window.DF_CORE_VERSION = 'stage-1';
+
+    if (typeof window.DFUI === 'object' && window.DFUI) {
+      window.DFUI.setSubtitle('инфраструктура готова');
+    }
+
+    document.dispatchEvent(new CustomEvent('df:core-ready', {
+      detail: { db: Object.keys(db).length, net: Object.keys(net).length }
+    }));
+  </script>
+</body>
+</html>
