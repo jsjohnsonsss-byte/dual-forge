@@ -1,14 +1,15 @@
 /**
  * DualForge AI — onboarding.js
- * Мастер старта как полноэкранный оверлей: фиксированная шапка (×, шаг 1/5),
- * прокручиваемое тело, закреплённый подвал (Назад / Пропустить / Далее).
- * Плюс «Быстрый выбор» площадки, вкладки «Ключи» и «Проекты».
+ * Мастер старта (полноэкранный оверлей, 5 шагов) + вкладки «Ключи» и «Проекты».
+ * Шаги 2 и 5 обязательно фиксируют keyId (профиль ключа + GitHub-токен) в проекте.
  */
 
-import { now, listGateways, saveGateway, saveGithubToken, listProjects, saveProject, deleteProject } from './db.js';
+import {
+  now, listGateways, saveGateway, saveGithubToken,
+  listProjects, saveProject, deleteProject, getProject
+} from './db.js';
 import { createAi } from './ai.js';
-import { createGithub, MEMORY_FILES } from './github.js';
-import { CLEAN_SEEDS } from './modals.js';
+import { createGithub, MEMORY_FILES, INITIAL_SEEDS } from './github.js';
 import {
   PLATFORM_TEMPLATES, PLATFORM_KEYS, platformTemplate, buildTemplatePatch,
   normalizeEconomy, FALLBACK_MODEL, FALLBACK_PRICING,
@@ -40,11 +41,11 @@ export const CURATOR_STEPS = Object.freeze([
       title: '📖 Подсказка учителя: где взять ключ и как это работает',
       points: [
         'В «Быстром выборе» нажми площадку и «Подставить шаблон в поля» — Base URL, валюта, модели и цены появятся в форме.',
-        'Ключ берётся в личном кабинете площадки, раздел «API keys» / «Ключи». На телефоне удобно скопировать строку вида sk-... прямо из браузера.',
-        'Один ключ обслуживает все проекты — второй раз его вводить не нужно, он хранится в разделе «Ключи».',
+        'Ключ берётся в личном кабинете площадки, раздел «API keys» / «Ключи». Скопируй строку вида sk-....',
+        'Один ключ обслуживает все проекты: второй раз его вводить не нужно, он хранится в разделе «Ключи».',
         'Кнопка «Проверить ключ (ping)» делает настоящий короткий запрос и читает reasoning_content у рассуждающих моделей.',
         'Любое поле остаётся открытым: шаблон только заполняет форму и никогда не перезаписывает твои правки при сохранении.',
-        'Пустая модель не блокирует сохранение: подставится копеечная ' + FALLBACK_MODEL + ' (' + FALLBACK_PRICING.priceIn + ' / ' + FALLBACK_PRICING.priceOut + ').'
+        'Пустая модель не блокирует сохранение: подставится ' + FALLBACK_MODEL + ' (' + FALLBACK_PRICING.priceIn + ' / ' + FALLBACK_PRICING.priceOut + ').'
       ]
     }
   },
@@ -52,7 +53,7 @@ export const CURATOR_STEPS = Object.freeze([
     id: 'repo',
     index: 2,
     title: 'GitHub и права токена',
-    hint: 'Owner, имя репозитория, ветка и токен. Пустой репозиторий — это норма, а не ошибка прав.',
+    hint: 'Owner, репозиторий, ветка и токен. Пустой репозиторий — норма, а не ошибка прав.',
     teacher: {
       title: '📖 Подсказка учителя: где взять токен и что отметить',
       points: [
@@ -60,8 +61,8 @@ export const CURATOR_STEPS = Object.freeze([
         'Обязательные галочки: repo (доступ к репозиториям) и workflow (права на .github/workflows, иначе APK не соберётся).',
         'Owner — твой логин или организация: github.com/USERNAME/REPO. Ветка обычно main.',
         'Токен показывается один раз — скопируй сразу. Вид: ghp_... (classic) или github_pat_... (fine-grained).',
-        'Репозиторий может быть пустым: проверка скажет «запись разрешена» и не выдаст ложную ошибку прав.',
-        'Токен хранится в пуле шлюза: один GitHub-токен снова работает для многих проектов.'
+        'Пустой репозиторий проверяется без ложных ошибок: доступ на запись определяется по permissions.push.',
+        'Токен сохраняется в профиле ключа (keyId) и не слетает после закрытия Мастера.'
       ]
     }
   },
@@ -73,7 +74,7 @@ export const CURATOR_STEPS = Object.freeze([
     teacher: {
       title: '📖 Подсказка учителя: зачем три файла памяти',
       points: [
-        'ARCHITECTURE.md — карта модулей: кто за что отвечает и какие контракты нельзя ломать. Список файлов обновляется в блоке DF:TREE.',
+        'ARCHITECTURE.md — карта модулей: кто за что отвечает и какие контракты нельзя ломать. Дерево файлов обновляется в блоке DF:TREE.',
         'DEVLOG.md — журнал разработки: что сделано и почему. Экономит токены — модель читает историю, а не переспрашивает.',
         '.ai-rules.md — правила проекта: модули 150–300 строк, файл выдаётся целиком, экспорты не меняются.',
         'Память читают Техник и Доктор, поэтому ответы попадают в архитектуру, а не в воздух.',
@@ -89,11 +90,11 @@ export const CURATOR_STEPS = Object.freeze([
     teacher: {
       title: '📖 Подсказка учителя: как сэкономить бюджет на старте',
       points: [
-        'Пиши идею коротко и по делу: лишние абзацы — это лишние входные токены в каждом запросе.',
+        'Пиши идею коротко: лишние абзацы — это лишние входные токены в каждом запросе.',
         'Начинай на тарифе «Эконом» (' + FALLBACK_MODEL + '), код — на «Знатоке»: так тратится в разы меньше.',
         'Глубину памяти чата держи 2–4 сообщения: старый код автоматически вырезается из истории.',
-        'Теоретик формирует ТЗ в блоке === ТЗ ДЛЯ ТЕХНИКА ===, и Техник получает задачу одной кнопкой.',
-        'Предупреждающий лимит бюджета настраивается в «Ключи → Экономика».'
+        '«+ Новый чат» с чистого листа убирает старую переписку: помощник опирается только на .md памяти.',
+        'Предупреждающий лимит бюджета настраивается в «Ключи → Экономика», там же расход по каждому режиму.'
       ]
     }
   },
@@ -101,15 +102,15 @@ export const CURATOR_STEPS = Object.freeze([
     id: 'start',
     index: 5,
     title: 'Первый коммит и старт',
-    hint: 'Готово: создаём проект и открываем чат. Первый APK соберёт GitHub Actions.',
+    hint: 'Готово: создаём проект, привязываем ключ и открываем чат Теоретика.',
     teacher: {
       title: '📖 Подсказка учителя: что произойдёт после нажатия',
       points: [
-        'Создаётся профиль проекта: репозиторий, ветка, шлюз и счётчики расходов (общие и на лечение ошибок).',
+        'Создаётся профиль проекта: репозиторий, ветка, keyId шлюза и счётчики расходов по режимам.',
         'GitHub Actions соберёт app-debug.apk — файл появится в Artifacts запуска, ссылка в «Докторе» и шапке 🌐.',
         'Перед каждым коммитом создаётся снапшот (до 50 версий) — откат доступен в «История версий».',
         'Ошибки сборки лечатся в «Докторе»: он сам заберёт аннотации упавшего шага и предложит патч.',
-        'Новый проект позже поднимается в два клика: ключ и токен уже сохранены.'
+        'Новый проект позже поднимается в два клика: keyId и токен уже сохранены.'
       ]
     }
   }
@@ -164,7 +165,7 @@ export async function probeRepoAccess({ token = '', owner = '', repo = '', branc
 
 export async function initProjectMemory(gh, options = {}) {
   if (!gh) throw new Error('initProjectMemory: нужен GitHub-клиент');
-  const seeds = { ...CLEAN_SEEDS };
+  const seeds = { ...INITIAL_SEEDS };
   if (options.idea) {
     seeds['ARCHITECTURE.md'] = '# ARCHITECTURE.md\n\n## Идея проекта\n\n' + String(options.idea).slice(0, 2000)
       + '\n\n## Дерево файлов\n\n<!-- DF:TREE:START -->\n- (пока нет файлов)\n<!-- DF:TREE:END -->\n';
@@ -172,11 +173,19 @@ export async function initProjectMemory(gh, options = {}) {
   const existing = await gh.getMemoryFiles().catch(() => ({ files: {}, missing: MEMORY_FILES.slice() }));
   const entries = [];
   for (const path of MEMORY_FILES) {
-    if (!existing.files || !existing.files[path]) entries.push({ path, content: seeds[path] || '' });
+    if (!existing.files || !existing.files[path]) entries.push({ path, content: seeds[path] || INITIAL_SEEDS[path] || '' });
   }
   if (!entries.length) return { committed: false, paths: [], reason: 'memory-exists' };
   const result = await gh.commitEntries(entries, options.message || 'DualForge: инициализация памяти проекта');
   return { committed: true, paths: entries.map((entry) => entry.path), result };
+}
+
+export async function attachKeyToProject(projectId, keyId) {
+  if (!projectId || !keyId) return null;
+  const project = await getProject(projectId).catch(() => null);
+  if (!project) return null;
+  const saved = await saveProject({ id: projectId, keyId, gatewayId: keyId });
+  return saved || null;
 }
 
 export function createOnboarding(deps = {}) {
@@ -197,6 +206,7 @@ export function createOnboarding(deps = {}) {
     economyDraft: null,
     substituted: '',
     gatewayId: null,
+    keyId: null,
     projectId: null,
     ping: null,
     access: null,
@@ -211,6 +221,7 @@ export function createOnboarding(deps = {}) {
     skipped: state.skipped,
     templateId: state.templateId,
     substituted: state.substituted,
+    keyId: state.keyId,
     draft: {
       ...state.draft,
       apiKey: state.draft.apiKey ? '***' : '',
@@ -321,6 +332,7 @@ export function createOnboarding(deps = {}) {
       if (state.economyDraft) payload.economy = normalizeEconomy(state.economyDraft);
       const saved = await saveGateway(payload);
       state.gatewayId = saved.id;
+      state.keyId = saved.id;
       state.substituted = typedModel ? '' : FALLBACK_MODEL;
       emit('onboarding:gateway-saved', { note: saved.id });
       return saved;
@@ -356,12 +368,20 @@ export function createOnboarding(deps = {}) {
         branch: state.draft.branch || 'main'
       });
       state.access = result;
-      if (result.ok && state.gatewayId && state.draft.token) {
-        await saveGithubToken(state.gatewayId, {
-          label: 'GitHub · ' + state.draft.owner + '/' + state.draft.repo,
-          token: state.draft.token
-        }).catch(() => null);
+
+      if (result.ok && state.draft.token) {
+        if (!state.gatewayId) await saveGatewayStep().catch(() => null);
+        if (state.gatewayId) {
+          const token = await saveGithubToken(state.gatewayId, {
+            label: 'GitHub · ' + state.draft.owner + '/' + state.draft.repo,
+            token: state.draft.token
+          }).catch(() => null);
+          state.keyId = (token && token.id) || state.gatewayId;
+        }
       }
+
+      if (state.projectId && state.keyId) await attachKeyToProject(state.projectId, state.keyId).catch(() => null);
+
       emit('onboarding:access', { note: String(result.reason || result.status || '') });
       return result;
     } finally {
@@ -393,26 +413,40 @@ export function createOnboarding(deps = {}) {
   async function createProject() {
     const draft = state.draft;
     if (!state.gatewayId) await saveGatewayStep();
+    const keyId = state.keyId || state.gatewayId;
     const project = await saveProject({
       id: state.projectId || undefined,
       name: draft.projectName || 'DualForge AI',
       repoOwner: draft.owner || '',
       repoName: draft.repo || '',
       branch: draft.branch || 'main',
-      gatewayId: state.gatewayId,
+      gatewayId: state.gatewayId || keyId,
+      keyId: keyId || null,
       appId: 'com.dualforge.ai'
     });
     state.projectId = project.id;
-    emit('onboarding:project', { note: project.id });
+    if (keyId) {
+      await attachKeyToProject(project.id, keyId).catch(() => null);
+      await saveProject({ id: project.id, keyId }).catch(() => null);
+    }
+    emit('onboarding:project', { note: project.id + ':' + (keyId || '') });
     return project;
   }
 
   async function finish() {
-    const project = state.projectId ? { id: state.projectId } : await createProject();
+    const project = state.projectId ? await getProject(state.projectId) : null;
+    const saved = project || await createProject();
+    if (saved && (state.keyId || state.gatewayId)) {
+      await saveProject({ id: saved.id, keyId: state.keyId || state.gatewayId }).catch(() => null);
+    }
     state.skipped = true;
     state.collapsed = true;
-    emit('onboarding:done', { note: project.id });
-    return { gatewayId: state.gatewayId, projectId: project.id };
+    emit('onboarding:done', { note: saved.id });
+    return {
+      gatewayId: state.gatewayId,
+      keyId: state.keyId || state.gatewayId,
+      projectId: saved.id
+    };
   }
 
   return {
@@ -441,13 +475,14 @@ export function renderOnboarding(root, onboarding, options = {}) {
   root.classList.add('curator-overlay');
   root.hidden = false;
 
-  const getOptions = () => root.__dfCuratorOptions || {};
   root.__dfCuratorOptions = {
     onNotice: options.onNotice || (() => {}),
     onDone: options.onDone || (() => {}),
     onClose: options.onClose || (() => {}),
     eco: options.eco || null
   };
+
+  const getOptions = () => root.__dfCuratorOptions || {};
 
   const draw = () => {
     const opts = getOptions();
@@ -486,7 +521,8 @@ export function renderOnboarding(root, onboarding, options = {}) {
         + '</div>'
         + '<p class="panel__hint">Валюта шаблона: ' + esc(template.currency) + ' · «цены в рублях»: ' + (template.rubMode ? 'вкл' : 'выкл') + '</p>'
         + (state.substituted
-          ? '<div class="curator-note">Пустая модель заменена на ' + esc(state.substituted) + ' (' + esc(FALLBACK_PRICING.priceIn) + ' / ' + esc(FALLBACK_PRICING.priceOut) + ')</div>'
+          ? '<div class="curator-note">Пустая модель заменена на ' + esc(state.substituted)
+            + ' (' + esc(FALLBACK_PRICING.priceIn) + ' / ' + esc(FALLBACK_PRICING.priceOut) + ')</div>'
           : '')
         + (state.ping
           ? '<div class="curator-note">' + (state.ping.ok
@@ -511,7 +547,8 @@ export function renderOnboarding(root, onboarding, options = {}) {
               + (state.access.empty ? ' · репозиторий пуст — это норма' : ' · ветка ' + esc(state.access.branch || draft.branch))
             : 'Ошибка: ' + esc(state.access.reason))
             + '</div>'
-          : '');
+          : '')
+        + (state.keyId ? '<p class="panel__hint">Профиль ключа: ' + esc(state.keyId) + '</p>' : '');
     } else if (step === 3) {
       form = '<p class="panel__hint">Создаём ARCHITECTURE.md, DEVLOG.md и .ai-rules.md. Существующие файлы не перезаписываются.</p>'
         + '<div class="curator-row"><button class="ghost-btn" type="button" data-act="init-memory">Инициализировать память</button></div>'
@@ -529,6 +566,7 @@ export function renderOnboarding(root, onboarding, options = {}) {
     } else {
       form = '<div class="curator-note">Шлюз: ' + esc(draft.label || '—') + ' · модель: ' + esc(draft.model || FALLBACK_MODEL)
         + '<br>Репозиторий: ' + esc((draft.owner || '—') + '/' + (draft.repo || '—')) + ' · ветка ' + esc(draft.branch || 'main')
+        + '<br>KeyId (профиль ключа + GitHub-токен): ' + esc(state.keyId || state.gatewayId || 'будет создан')
         + '<br>Память: ' + (state.memory && state.memory.committed ? 'создана' : 'будет создана при необходимости')
         + '</div>';
     }
@@ -622,7 +660,7 @@ export function renderOnboarding(root, onboarding, options = {}) {
           onboarding.prev();
         } else if (act === 'skip') {
           const snap = onboarding.skip();
-          opts.onDone({ skipped: true, gatewayId: snap.gatewayId, projectId: snap.projectId });
+          opts.onDone({ skipped: true, gatewayId: snap.gatewayId, keyId: snap.keyId, projectId: snap.projectId });
           return;
         } else if (act === 'next') {
           const state = onboarding.getState();
@@ -654,7 +692,8 @@ export function renderKeysView(root, deps = {}) {
     getActiveGatewayId = () => null,
     economy = null,
     onChanged = null,
-    onOpenCurator = null
+    onOpenCurator = null,
+    activeMode = 'technician'
   } = deps;
   const state = { gateways: [], activeId: null, loading: false };
 
@@ -720,7 +759,7 @@ export function renderKeysView(root, deps = {}) {
 
     const ecoHost = root.querySelector('#dfKeysEconomy');
     if (ecoHost) {
-      if (economy) renderEconomy(ecoHost, economy, { onNotice, showTemplates: false });
+      if (economy) renderEconomy(ecoHost, economy, { onNotice, showTemplates: false, activeMode });
       else ecoHost.innerHTML = '<div class="feed-note">Модули и тарифы станут доступны после создания шлюза.</div>';
     }
   };
@@ -840,7 +879,8 @@ export function renderProjectsView(root, deps = {}) {
         + '<span class="project-card__badge">' + esc(project.branch || 'main') + '</span></header>'
         + '<div class="project-card__repo">' + esc((project.repoOwner || '—') + '/' + (project.repoName || '—')) + '</div>'
         + '<div class="project-card__spend">всего: ' + esc(Number((project.spend && project.spend.total) || 0).toFixed(2)) + ' ₽ · лечение: '
-        + esc(Number((project.spend && project.spend.doctor) || 0).toFixed(2)) + ' ₽</div>'
+        + esc(Number((project.spend && project.spend.doctor) || 0).toFixed(2)) + ' ₽'
+        + (project.keyId ? ' · keyId: ' + esc(project.keyId) : ' · keyId не привязан') + '</div>'
         + '<div class="project-card__row">'
         + '<button class="ghost-btn" type="button" data-act="select">Открыть</button>'
         + '<button class="stop-btn" type="button" data-act="delete">Удалить</button>'
@@ -868,7 +908,7 @@ export function renderProjectsView(root, deps = {}) {
       + '<input id="prjRepo" type="text" spellcheck="false" placeholder="dual-forge"></label>'
       + '<label class="field"><span class="field__label">Ветка</span>'
       + '<input id="prjBranch" type="text" value="main"></label>'
-      + '<label class="field"><span class="field__label">Шлюз</span>'
+      + '<label class="field"><span class="field__label">Шлюз (keyId)</span>'
       + '<select id="prjGateway">' + gatewayOptions + '</select></label>'
       + '<button class="send-btn" type="button" data-act="create">Создать проект</button>'
       + '</div></section>';
@@ -918,12 +958,14 @@ export function renderProjectsView(root, deps = {}) {
           const owner = value('#prjOwner');
           const repo = value('#prjRepo');
           if (!owner || !repo) throw new Error('Укажи Owner и репозиторий');
+          const keyId = value('#prjGateway') || gatewayId || null;
           const created = await saveProject({
             name: value('#prjName') || 'DualForge AI',
             repoOwner: owner,
             repoName: repo,
             branch: value('#prjBranch') || 'main',
-            gatewayId: value('#prjGateway') || gatewayId || null,
+            gatewayId: keyId,
+            keyId,
             appId: 'com.dualforge.ai'
           });
           state.activeId = created.id;
