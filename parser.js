@@ -1,13 +1,17 @@
 /**
  * DualForge AI — parser.js
- * Универсальный разбор ответов: файлы, ТЗ, сообщение коммита, адаптивный Diff Guard.
- * Модуль без зависимостей — используется и в браузере, и в тестах.
+ * Гарантированный мульти-парсер ответа: находит ВСЕ файлы в одном ответе —
+ * блоки с 4 кавычками ````lang:path, с 3 кавычками ```lang:path,
+ * комментарий // file: path в первой строке и XML-теги <file path="...">.
+ * Плюс извлечение ТЗ, сообщения коммита и адаптивный Diff Guard.
  */
 
 export const FILE_FENCE = '`'.repeat(4);
 export const OPEN_FENCE_RE = /^\s*(`{3,}|~{3,})(.*)$/;
-export const FILE_COMMENT_RE = /^(?:\/\/|#|--|<!--)\s*(?:file|файл|path|путь)\s*[:=]\s*([^\s>]+)/i;
+export const CLOSE_FENCE_RE = /^\s*(`{3,}|~{3,})\s*$/;
+export const FILE_COMMENT_RE = /^(?:\/\/|#|--|<!--|;)\s*(?:file|filename|файл|path|путь)\s*[:=]\s*([^\s>*]+)/i;
 export const TZ_START_RE = /===\s*ТЗ\s*ДЛЯ\s*ТЕХНИКА\s*===/i;
+export const XML_FILE_RE = /<file\b[^>]*\bpath\s*=\s*["']([^"']+)["'][^>]*>([\s\S]*?)<\/file>/gi;
 
 export const GUARD_DEFAULTS = Object.freeze({
   targetMin: 250,
@@ -18,7 +22,13 @@ export const GUARD_DEFAULTS = Object.freeze({
   highSeverityRatio: 0.35
 });
 
-const BINARY_EXT = Object.freeze(['png', 'jpg', 'jpeg', 'gif', 'webp', 'ico', 'bmp', 'svg', 'mp3', 'wav', 'ogg', 'm4a', 'mp4', 'webm', 'zip', 'apk', 'aab', 'jar', 'ttf', 'otf', 'woff', 'woff2', 'pdf']);
+const BINARY_EXT = Object.freeze([
+  'png', 'jpg', 'jpeg', 'gif', 'webp', 'ico', 'bmp', 'svg',
+  'mp3', 'wav', 'ogg', 'm4a', 'mp4', 'webm', 'zip', 'apk', 'aab', 'jar',
+  'ttf', 'otf', 'woff', 'woff2', 'pdf'
+]);
+
+const GENERIC_MESSAGES = /^(update|updates|обновление|обновлено|правки|изменения|changes|fix|fixes|ok|ок|готово|done|файлы|files|итог|summary|ответ|response)$/i;
 
 export function normalizePath(path) {
   return String(path || '')
@@ -50,12 +60,23 @@ export function trimTrailingBlank(text) {
   return String(text ?? '').replace(/[ \t]+$/gm, '').replace(/\n{3,}$/, '\n').replace(/^\n+/, '');
 }
 
+export function looksLikePath(value) {
+  const path = String(value || '').trim();
+  if (!path || /\s/.test(path)) return false;
+  return /[./]/.test(path) && /[A-Za-z0-9_]/.test(path);
+}
+
+/**
+ * Один проход по тексту: собирает все огороженные блоки, уважая длину забора.
+ * Блок с 4 кавычками внутри себя без проблем содержит блоки с 3 кавычками.
+ */
 export function scanFencedBlocks(text) {
   const lines = String(text ?? '').split(/\r?\n/);
   const blocks = [];
-  for (let i = 0; i < lines.length; i += 1) {
+  let i = 0;
+  while (i < lines.length) {
     const open = OPEN_FENCE_RE.exec(lines[i]);
-    if (!open) continue;
+    if (!open) { i += 1; continue; }
     const fenceChar = open[1][0];
     const fenceLen = open[1].length;
     const header = String(open[2] || '').trim();
@@ -63,62 +84,100 @@ export function scanFencedBlocks(text) {
     let closed = false;
     let j = i + 1;
     for (; j < lines.length; j += 1) {
-      const close = /^\s*(`{3,}|~{3,})\s*$/.exec(lines[j]);
+      const close = CLOSE_FENCE_RE.exec(lines[j]);
       if (close && close[1][0] === fenceChar && close[1].length >= fenceLen) { closed = true; break; }
       body.push(lines[j]);
     }
-    blocks.push({ header, body: body.join('\n'), fence: fenceChar.repeat(fenceLen), closed, startLine: i + 1, endLine: j + 1 });
-    i = j;
+    blocks.push({
+      header,
+      body: body.join('\n'),
+      fence: fenceChar.repeat(fenceLen),
+      fenceLen,
+      closed,
+      startLine: i + 1,
+      endLine: closed ? j + 1 : lines.length
+    });
+    i = closed ? j + 1 : lines.length;
   }
   return blocks;
 }
 
 export function parseFenceHeader(header) {
-  const value = String(header || '').trim();
+  const value = String(header || '').trim().replace(/^["'`]+|["'`]+$/g, '');
   if (!value) return { lang: '', path: '' };
 
   const withColon = /^([A-Za-z0-9_+#.-]+)\s*:\s*(\S.*)$/.exec(value);
   if (withColon) return { lang: withColon[1].toLowerCase(), path: normalizePath(withColon[2]) };
 
-  const withSpace = /^([A-Za-z0-9_+#.-]+)\s+(\S+)$/.exec(value);
-  if (withSpace) return { lang: withSpace[1].toLowerCase(), path: normalizePath(withSpace[2]) };
+  const withEqual = /^([A-Za-z0-9_+#.-]+)\s*=\s*(\S.*)$/.exec(value);
+  if (withEqual) return { lang: withEqual[1].toLowerCase(), path: normalizePath(withEqual[2]) };
 
-  if (/[./]/.test(value) && !/\s/.test(value)) return { lang: '', path: normalizePath(value) };
+  const parts = value.split(/\s+/).filter(Boolean);
+  if (parts.length >= 2) {
+    const candidate = parts[parts.length - 1];
+    if (looksLikePath(candidate)) return { lang: parts[0].toLowerCase(), path: normalizePath(candidate) };
+  }
+
+  if (looksLikePath(value)) return { lang: '', path: normalizePath(value) };
   return { lang: value.toLowerCase(), path: '' };
 }
 
-function blockToFile(block) {
-  if (!block || !block.body.trim()) return null;
-  const firstLine = (block.body.split('\n')[0] || '').trim();
-  const fromComment = FILE_COMMENT_RE.exec(firstLine);
-  const parsed = parseFenceHeader(block.header);
+function findPathInBody(body) {
+  const lines = String(body || '').split('\n').slice(0, 4);
+  for (const line of lines) {
+    const match = FILE_COMMENT_RE.exec(line.trim());
+    if (match) return { path: normalizePath(match[1]), line };
+  }
+  return null;
+}
 
-  const path = parsed.path || (fromComment ? normalizePath(fromComment[1]) : '');
-  if (!path) return null;
+export function blockToFile(block) {
+  if (!block) return null;
+  const rawBody = String(block.body || '');
+  if (!rawBody.trim()) return null;
 
-  let content = block.body;
-  if (fromComment && !parsed.path) content = content.split('\n').slice(1).join('\n');
+  const header = parseFenceHeader(block.header);
+  let path = header.path;
+  let content = rawBody;
+
+  if (!path) {
+    const inBody = findPathInBody(rawBody);
+    if (inBody) {
+      path = inBody.path;
+      const lines = rawBody.split('\n');
+      const index = lines.findIndex((line) => line.trim() === inBody.line.trim());
+      content = index >= 0 ? lines.slice(index + 1).join('\n') : rawBody;
+    }
+  }
+
+  if (!path || isBinaryLike(path)) return null;
+
+  const clean = trimTrailingBlank(content);
+  if (!clean.trim()) return null;
 
   return {
     path,
-    content: trimTrailingBlank(content),
-    lang: parsed.lang || extOfPath(path),
-    source: 'fence',
+    content: clean,
+    lang: header.lang || extOfPath(path),
+    source: block.fenceLen >= 4 ? 'fence4' : 'fence3',
     fence: block.fence,
-    lines: countLines(trimTrailingBlank(content))
+    lines: countLines(clean),
+    bytes: clean.length
   };
 }
 
 export function scanXmlFiles(text) {
   const out = [];
-  const re = /<file\b[^>]*\bpath\s*=\s*"([^"]+)"[^>]*>([\s\S]*?)<\/file>/gi;
   const source = String(text ?? '');
-  let match = re.exec(source);
+  XML_FILE_RE.lastIndex = 0;
+  let match = XML_FILE_RE.exec(source);
   while (match) {
     const path = normalizePath(match[1]);
     const content = trimTrailingBlank(String(match[2] || '').replace(/^\r?\n/, ''));
-    if (path && content) out.push({ path, content, lang: extOfPath(path), source: 'xml', fence: '', lines: countLines(content) });
-    match = re.exec(source);
+    if (path && content.trim() && !isBinaryLike(path)) {
+      out.push({ path, content, lang: extOfPath(path), source: 'xml', fence: '', lines: countLines(content), bytes: content.length });
+    }
+    match = XML_FILE_RE.exec(source);
   }
   return out;
 }
@@ -128,10 +187,30 @@ export function dedupeFiles(files) {
   for (const file of files || []) {
     if (!file || !file.path) continue;
     const path = normalizePath(file.path);
-    if (!path) continue;
-    map.set(path, { ...file, path });
+    if (!path || isBinaryLike(path)) continue;
+    const content = trimTrailingBlank(file.content || '');
+    if (!content.trim()) continue;
+    map.set(path, { ...file, path, content, lines: countLines(content), bytes: content.length });
   }
   return Array.from(map.values());
+}
+
+/** Главный вход мульти-парсера: все файлы ответа, без исключений. */
+export function scanAllFiles(text) {
+  const source = String(text ?? '');
+  const fromFences = scanFencedBlocks(source).map(blockToFile).filter(Boolean);
+  const fromXml = scanXmlFiles(source);
+  return dedupeFiles([...fromFences, ...fromXml]);
+}
+
+export function filesSummary(files) {
+  const list = Array.isArray(files) ? files.filter(Boolean) : [];
+  return {
+    count: list.length,
+    names: list.map((file) => file.path),
+    lines: list.reduce((acc, file) => acc + (Number(file.lines) || countLines(file.content)), 0),
+    bytes: list.reduce((acc, file) => acc + (Number(file.bytes) || String(file.content || '').length), 0)
+  };
 }
 
 export function extractRequirements(text) {
@@ -141,7 +220,11 @@ export function extractRequirements(text) {
   const rest = source.slice(start.index + start[0].length);
   const end = rest.search(/\n\s*===\s*[А-ЯЁA-Z][^=\n]{2,60}\s*===\s*\n/);
   const body = (end >= 0 ? rest.slice(0, end) : rest).trim();
-  return body ? `=== ТЗ ДЛЯ ТЕХНИКА ===\n${body}` : null;
+  return body ? '=== ТЗ ДЛЯ ТЕХНИКА ===\n' + body : null;
+}
+
+export function hasRequirements(text) {
+  return TZ_START_RE.test(String(text || ''));
 }
 
 export function extractSummary(text) {
@@ -163,12 +246,10 @@ function cleanLine(line) {
     .trim();
 }
 
-const GENERIC_MESSAGES = /^(update|updates|обновление|обновлено|правки|изменения|changes|fix|fixes|ok|ок|готово|done|файлы|files|итог|summary)$/i;
-
 function clampMessage(text) {
   const value = cleanLine(text).replace(/[.;:!]+$/, '');
   if (!value) return '';
-  return value.length > 72 ? `${value.slice(0, 69).trim()}…` : value;
+  return value.length > 72 ? value.slice(0, 69).trim() + '…' : value;
 }
 
 export function extractCommitMessage(text, files = [], fallback = '') {
@@ -182,25 +263,29 @@ export function extractCommitMessage(text, files = [], fallback = '') {
   for (const raw of extractSummary(source).split('\n')) {
     const value = clampMessage(raw);
     if (!value || GENERIC_MESSAGES.test(value)) continue;
-    if (/^[\w./-]+\.(js|mjs|css|html|json|md|yml|yaml)$/i.test(value)) continue;
+    if (/^[\w./-]+\.(js|mjs|cjs|css|html|json|md|ya?ml)$/i.test(value)) continue;
+    if (value.length < 4) continue;
     return value;
   }
 
   const paths = (files || []).map((file) => (typeof file === 'string' ? file : file && file.path)).filter(Boolean);
   if (fallback) return clampMessage(fallback) || 'DualForge: обновление проекта';
-  if (paths.length === 1) return `DualForge: обновлён ${paths[0]}`;
-  if (paths.length > 1) return `DualForge: обновлено файлов — ${paths.length}`;
+  if (paths.length === 1) return 'DualForge: обновлён ' + paths[0];
+  if (paths.length > 1) return 'DualForge: обновлено файлов — ' + paths.length;
   return 'DualForge: обновление проекта';
 }
 
 export function parseResponse(text) {
   const source = String(text ?? '');
-  const fromFences = scanFencedBlocks(source).map(blockToFile).filter(Boolean);
-  const files = dedupeFiles([...fromFences, ...scanXmlFiles(source)]);
+  const files = scanAllFiles(source);
+  const summary = filesSummary(files);
   return {
     text: source,
     files,
+    fileCount: summary.count,
+    fileNames: summary.names,
     requirements: extractRequirements(source),
+    hasRequirements: hasRequirements(source),
     commitMessage: extractCommitMessage(source, files),
     summary: extractSummary(source),
     hasFiles: files.length > 0
@@ -237,7 +322,7 @@ export function evaluateFiles(files, previous = {}, options = {}) {
           code: 'shrink',
           severity: ratio < cfg.highSeverityRatio ? 'high' : 'medium',
           path,
-          message: `Код сокращён на ${Math.round((1 - ratio) * 100)}% (${before} → ${after} строк). Возможна потеря рабочего кода.`
+          message: 'Код сокращён на ' + Math.round((1 - ratio) * 100) + '% (' + before + ' → ' + after + ' строк).'
         });
       }
     }
@@ -245,11 +330,11 @@ export function evaluateFiles(files, previous = {}, options = {}) {
     if (after === 0) {
       issues.push({ code: 'empty', severity: 'high', path, message: 'Файл пришёл пустым — вероятна ошибка генерации.' });
     } else if (after > cfg.warnMax) {
-      issues.push({ code: 'oversize', severity: 'high', path, message: `Файл ${after} строк — выше порога оценки ${cfg.warnMax}. Риск обрезки ответа.` });
+      issues.push({ code: 'oversize', severity: 'high', path, message: 'Файл ' + after + ' строк — выше порога оценки ' + cfg.warnMax + '.' });
     } else if (after > cfg.targetMax) {
-      issues.push({ code: 'long', severity: 'low', path, message: `Файл ${after} строк — в зоне оценки (${cfg.targetMax}–${cfg.warnMax}), целевой размер ${cfg.targetMin}–${cfg.targetMax}.` });
+      issues.push({ code: 'long', severity: 'low', path, message: 'Файл ' + after + ' строк — в зоне оценки.' });
     } else if (after > 0 && after < Math.floor(cfg.targetMin / 2) && before === 0) {
-      issues.push({ code: 'tiny', severity: 'low', path, message: `Новый файл ${after} строк — меньше половины целевого размера.` });
+      issues.push({ code: 'tiny', severity: 'low', path, message: 'Новый файл ' + after + ' строк — меньше половины целевого размера.' });
     }
   }
 
@@ -293,8 +378,8 @@ export function createDiffGuard(options = {}) {
 
 export function formatGuardReport(guard) {
   if (!guard || guard.status !== 'warn') return 'Diff Guard: изменений, требующих подтверждения, нет.';
-  const lines = [`Diff Guard: сокращение кода ${Math.round(guard.reduction * 100)}%`];
-  for (const issue of guard.issues) lines.push(`• [${issue.severity}] ${issue.path}: ${issue.message}`);
+  const lines = ['Diff Guard: сокращение кода ' + Math.round(guard.reduction * 100) + '%'];
+  for (const issue of guard.issues) lines.push('• [' + issue.severity + '] ' + issue.path + ': ' + issue.message);
   lines.push('Выбор: «Подтвердить сокращение (рефакторинг)» или «Вернуть полный код без сокращений».');
   return lines.join('\n');
 }
