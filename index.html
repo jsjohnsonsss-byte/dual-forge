@@ -10,6 +10,10 @@
   <meta name="description" content="DualForge AI — автономная мобильная студия разработки Android APK" />
   <title>DualForge AI</title>
 
+  <style>
+    @keyframes dfSpin { from { transform: rotate(0deg); } to { transform: rotate(360deg); } }
+  </style>
+
   <!-- ПЕРВЫЙ скрипт документа: закрываемый диагностический баннер -->
   <script>
   (function () {
@@ -163,10 +167,11 @@
       </button>
     </div>
     <label class="mode-toggle" for="directMode">
-      <span class="mode-toggle__label">Прямой режим</span>
+      <span class="mode-toggle__label">Прямой</span>
       <input type="checkbox" id="directMode" role="switch" aria-checked="false" />
       <span class="mode-toggle__track" aria-hidden="true"><span class="mode-toggle__knob"></span></span>
     </label>
+    <button class="ghost-btn" id="btnNewChat" type="button" aria-label="Новый чат">+ Новый чат</button>
   </div>
 
   <section class="curator-host" id="dfCuratorHost" hidden></section>
@@ -255,7 +260,7 @@
       <button class="drawer__item" type="button" data-drawer="about">ℹ️ О сборке</button>
     </nav>
     <footer class="drawer__foot">
-      <span id="drawerVersion">DualForge AI · v4</span>
+      <span id="drawerVersion">DualForge AI · v6</span>
     </footer>
   </aside>
 
@@ -371,9 +376,8 @@
       document.body.classList.remove('is-locked');
     }
 
-    function setRoom(room) {
+    function paintRoom(room) {
       state.room = room === 'technician' ? 'technician' : 'theorist';
-      if (state.room === 'theorist') state.direct = false;
       document.body.setAttribute('data-room', state.room);
       document.querySelectorAll('.room-tab').forEach(function (tab) {
         var on = tab.getAttribute('data-room') === state.room && !state.direct;
@@ -382,6 +386,11 @@
       });
       $('directMode').checked = state.direct;
       document.body.setAttribute('data-mode', state.direct ? 'direct' : 'duo');
+    }
+
+    function setRoom(room) {
+      state.direct = false;
+      paintRoom(room);
       emit('df:room', { room: state.room });
     }
 
@@ -423,7 +432,6 @@
       if (!box) return;
       box.innerHTML = html ? String(html) : '';
     }
-
     function setMeter(tokens, rub) {
       state.session.tokens = Number(tokens) || 0;
       state.session.rub = Number(rub) || 0;
@@ -454,11 +462,7 @@
     }
 
     document.querySelectorAll('.room-tab').forEach(function (tab) {
-      tab.addEventListener('click', function () {
-        state.direct = false;
-        setRoom(tab.getAttribute('data-room'));
-        setRoom(state.room);
-      });
+      tab.addEventListener('click', function () { setRoom(tab.getAttribute('data-room')); });
     });
 
     document.querySelectorAll('.tariff').forEach(function (btn) {
@@ -475,9 +479,13 @@
           tab.setAttribute('aria-selected', 'false');
         });
       } else {
-        setRoom(state.room);
+        paintRoom(state.room);
       }
       emit('df:direct', { direct: state.direct });
+    });
+
+    $('btnNewChat').addEventListener('click', function () {
+      emit('df:new-chat', { channel: state.direct ? 'direct' : state.room });
     });
 
     $('btnDrawer').addEventListener('click', openDrawer);
@@ -492,10 +500,7 @@
     $('btnPages').addEventListener('click', function () { emit('df:action', { action: 'pages' }); });
     $('btnCompact').addEventListener('click', function () { emit('df:action', { action: 'compact' }); });
     $('btnExpand').addEventListener('click', function () { setExpanded(!state.expanded); });
-
-    $('btnFiles').addEventListener('click', function () {
-      emit('df:action', { action: 'files' });
-    });
+    $('btnFiles').addEventListener('click', function () { emit('df:action', { action: 'files' }); });
 
     $('filePicker').addEventListener('change', function (event) {
       var names = Array.prototype.map.call(event.target.files || [], function (file) { return file.name; });
