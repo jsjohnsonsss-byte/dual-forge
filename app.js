@@ -1,7 +1,8 @@
 /**
  * DualForge AI — app.js
- * Главный контроллер: 5 вкладок, Drawer, Мастер старта, приоритет тарифа для Техника.
- * Сначала привязка интерфейса, потом сеть и IndexedDB. Любое исключение → красный баннер.
+ * Главный контроллер: чистый чат с приветственной карточкой,
+ * полноэкранный Мастер старта, 5 вкладок и Drawer.
+ * Интерфейс привязывается до сети; любое исключение → красный баннер.
  */
 
 import { openDB, listGateways, getGateway, listProjects, getProject } from './db.js';
@@ -14,12 +15,12 @@ import { createChat, renderChat, CHANNELS, CHANNEL_META } from './chat-ui.js';
 import { createModals, renderFilesView } from './modals.js';
 import { createOnboarding, renderOnboarding, renderKeysView, renderProjectsView } from './onboarding.js';
 
-export const APP_VERSION = '5.0.0';
+export const APP_VERSION = '5.1.0';
 
 const ACTIVE_KEY = 'df.active';
+
 const VIEW_TITLES = Object.freeze({
   chat: 'Чат',
-  curator: 'Мастер старта',
   doctor: 'Доктор',
   files: 'Файлы',
   keys: 'Ключи',
@@ -58,7 +59,7 @@ export function notify(text, kind = '') {
   try {
     if (window.DFUI && typeof window.DFUI.toast === 'function') window.DFUI.toast(message, kind || undefined);
     else if (typeof console !== 'undefined') console.log('[DualForge]', message);
-  } catch (_) { /* тост не должен ронять приложение */ }
+  } catch (_) { /* тост не роняет приложение */ }
 }
 
 export function report(kind, error, meta = '') {
@@ -88,6 +89,8 @@ function writeActive(patch = {}) {
   }
 }
 
+/* ---------- ХОСТ ВКЛАДОК ---------- */
+
 function ensureHost() {
   if (app.host && document.body.contains(app.host)) return app.host;
   const host = document.createElement('section');
@@ -106,28 +109,122 @@ function ensureHost() {
   return host;
 }
 
+/* ---------- МАСТЕР СТАРТА: ПОЛНОЭКРАННЫЙ ОВЕРЛЕЙ ---------- */
+
+function ensureCuratorOverlay() {
+  let overlay = document.getElementById('dfCuratorOverlay');
+  if (overlay) return overlay;
+  const legacy = document.getElementById('dfCuratorHost');
+  if (legacy) {
+    legacy.id = 'dfCuratorOverlay';
+    legacy.className = 'curator-overlay';
+    legacy.hidden = true;
+    legacy.setAttribute('role', 'dialog');
+    legacy.setAttribute('aria-modal', 'true');
+    return legacy;
+  }
+  overlay = document.createElement('div');
+  overlay.id = 'dfCuratorOverlay';
+  overlay.className = 'curator-overlay';
+  overlay.hidden = true;
+  overlay.setAttribute('role', 'dialog');
+  overlay.setAttribute('aria-modal', 'true');
+  document.body.appendChild(overlay);
+  return overlay;
+}
+
+function ensureOnboarding() {
+  if (app.onboarding) return app.onboarding;
+  app.onboarding = createOnboarding({
+    eco: () => app.economy,
+    onNotice: notify,
+    onEvent: () => {}
+  });
+  return app.onboarding;
+}
+
+function renderCurator() {
+  const overlay = ensureCuratorOverlay();
+  const onboarding = ensureOnboarding();
+  overlay.hidden = false;
+  overlay.classList.add('is-open');
+  document.body.classList.add('no-scroll');
+  renderOnboarding(overlay, onboarding, {
+    eco: app.economy,
+    onNotice: notify,
+    onClose: closeCurator,
+    onDone: async (result) => {
+      try {
+        const done = result || {};
+        if (done.gatewayId) {
+          app.gatewayId = done.gatewayId;
+          writeActive({ gatewayId: done.gatewayId });
+        }
+        if (done.projectId) {
+          app.projectId = done.projectId;
+          writeActive({ projectId: done.projectId });
+        }
+        await reloadContext();
+        closeCurator();
+        showView(app.projectId ? 'chat' : 'projects');
+        notify(app.projectId ? 'Проект готов — можно писать ТЗ' : 'Мастер старта закрыт', 'ok');
+      } catch (error) {
+        report('curator', error, 'done');
+      }
+    }
+  });
+  return overlay;
+}
+
+export function openCurator() {
+  try {
+    renderCurator();
+    return true;
+  } catch (error) {
+    report('curator', error, 'open');
+    return false;
+  }
+}
+
+export function closeCurator() {
+  const overlay = document.getElementById('dfCuratorOverlay');
+  if (overlay) {
+    overlay.hidden = true;
+    overlay.classList.remove('is-open');
+  }
+  document.body.classList.remove('no-scroll');
+  return true;
+}
+
+export function isCuratorOpen() {
+  const overlay = document.getElementById('dfCuratorOverlay');
+  return Boolean(overlay && !overlay.hidden);
+}
+
+/* ---------- ВКЛАДКИ ---------- */
+
 export function showView(view) {
-  let name = VIEW_TITLES[view] ? view : 'chat';
-  if (name === 'chat' && !app.projectId) name = 'curator';
+  if (view === 'curator') {
+    openCurator();
+    return app.view;
+  }
+
+  const name = VIEW_TITLES[view] ? view : 'chat';
   app.view = name;
 
   const host = ensureHost();
-  const curatorHost = $('dfCuratorHost');
   const chatMode = name === 'chat';
-  const curatorMode = name === 'curator';
 
   ['chatFeed', 'composer', 'roomSwitch'].forEach((id) => {
     const element = $(id);
     if (element) element.hidden = !chatMode;
   });
 
-  host.hidden = chatMode || curatorMode;
-  if (curatorHost) curatorHost.hidden = !curatorMode;
+  host.hidden = chatMode;
+  document.body.setAttribute('data-view', name);
 
-  const tabView = chatMode || curatorMode ? 'chat' : name;
-  document.body.setAttribute('data-view', tabView);
   document.querySelectorAll('.tab').forEach((tab) => {
-    const on = tab.getAttribute('data-view') === tabView;
+    const on = tab.getAttribute('data-view') === name;
     tab.classList.toggle('is-active', on);
     tab.setAttribute('aria-selected', on ? 'true' : 'false');
   });
@@ -135,12 +232,12 @@ export function showView(view) {
   const title = $('dfViewTitle');
   if (title) title.textContent = VIEW_TITLES[name] || '';
 
-  if (curatorMode) renderCurator();
-  else renderCurrentView();
-
+  renderCurrentView();
   if (chatMode) updateForecast();
   return name;
 }
+
+/* ---------- КОНТЕКСТ ---------- */
 
 function pickGithubToken(gateway) {
   const github = (gateway && gateway.github) || {};
@@ -178,27 +275,20 @@ function buildGithub() {
 function buildAi() {
   if (!app.gateway) return null;
   const overrides = app.settings && typeof app.settings.overridesFor === 'function'
-    ? app.settings.overridesFor(modelForChannel('technician'))
+    ? app.settings.overridesFor(modelForChannel('doctor'))
     : null;
   return createAi({
     provider: app.gateway.provider,
     baseUrl: app.gateway.baseUrl,
     apiKey: app.gateway.apiKey,
-    model: modelForChannel('technician'),
+    model: modelForChannel('doctor'),
     pult: overrides ? overrides.pult : undefined
   });
 }
 
 function rebuildModules() {
-  app.settings = createSettingsController({
-    gatewayId: app.gatewayId,
-    onEvent: () => {}
-  });
-  app.economy = createEconomy({
-    gatewayId: app.gatewayId,
-    projectId: app.projectId,
-    onEvent: () => {}
-  });
+  app.settings = createSettingsController({ gatewayId: app.gatewayId, onEvent: () => {} });
+  app.economy = createEconomy({ gatewayId: app.gatewayId, projectId: app.projectId, onEvent: () => {} });
   app.chat = createChat({
     gh: app.gh,
     gatewayId: app.gatewayId,
@@ -221,7 +311,7 @@ function rebuildModules() {
     onNotice: notify,
     onAfterChange: () => renderCurrentView()
   });
-  app.onboarding = createOnboarding({ eco: app.economy, onNotice: notify, onEvent: () => {} });
+  ensureOnboarding();
   if (app.chat && typeof app.chat.setTariff === 'function') app.chat.setTariff(app.tariff);
 }
 
@@ -274,31 +364,49 @@ export async function setActiveProject(id) {
   return app.projectId;
 }
 
-function renderCurator() {
-  const host = $('dfCuratorHost');
-  if (!host || !app.onboarding) return null;
-  host.hidden = false;
-  return renderOnboarding(host, app.onboarding, {
-    eco: app.economy,
-    onNotice: notify,
-    onDone: async (result) => {
-      try {
-        const done = result || {};
-        if (done.gatewayId) {
-          app.gatewayId = done.gatewayId;
-          writeActive({ gatewayId: done.gatewayId });
-        }
-        if (done.projectId) {
-          app.projectId = done.projectId;
-          writeActive({ projectId: done.projectId });
-        }
-        await reloadContext();
-        showView(app.projectId ? 'chat' : 'projects');
-        notify(app.projectId ? 'Проект готов — можно писать ТЗ' : 'Мастер старта свёрнут', 'ok');
-      } catch (error) {
-        report('curator', error, 'done');
-      }
-    }
+/* ---------- ЧАТ ---------- */
+
+function welcomeCardHtml() {
+  return '<div class="welcome-wrap">'
+    + '<section class="welcome-card">'
+    + '<div class="welcome-card__icon" aria-hidden="true">🚀</div>'
+    + '<h2 class="welcome-card__title">DualForge AI</h2>'
+    + '<p class="welcome-card__text">Пять шагов: шлюз, GitHub, память, идея и первый коммит.</p>'
+    + '<button class="send-btn welcome-card__btn" type="button" data-df-welcome="curator">🚀 Запустить Мастер старта</button>'
+    + '<p class="welcome-card__hint">Или открой ☰ — там первый пункт «Мастер старта (Путеводитель)».</p>'
+    + '</section></div>';
+}
+
+function renderChatPane() {
+  const feed = $('chatFeed');
+  if (!feed) return;
+
+  if (!app.chat) {
+    feed.innerHTML = '<div class="feed-note">Чат ещё не готов: проверь шлюз в «Ключи» и открой Мастер старта.</div>';
+    return;
+  }
+
+  const channel = CHANNELS.includes(app.chat.state.room) ? app.chat.state.room : 'theorist';
+  const messages = (app.chat.state.messages && app.chat.state.messages[channel]) || [];
+
+  if (!messages.length) {
+    feed.innerHTML = welcomeCardHtml();
+    return;
+  }
+
+  renderChat(feed, app.chat, { ui: window.DFUI || null, onNotice: notify });
+}
+
+function bindWelcome() {
+  const feed = $('chatFeed');
+  if (!feed || feed.__dfWelcomeBound) return;
+  feed.__dfWelcomeBound = true;
+  feed.addEventListener('click', (event) => {
+    const target = event.target;
+    if (!target || !target.closest) return;
+    const btn = target.closest('[data-df-welcome]');
+    if (!btn) return;
+    openCurator();
   });
 }
 
@@ -309,7 +417,8 @@ function updateForecast(tokensIn = 900, tokensOut = 700) {
     const forecast = app.economy.forecast({ tariffId: app.tariff, tokensIn, tokensOut });
     const html = '<span class="price-forecast__model">модель: ' + escapeText(forecast.model || '—') + '</span>'
       + '<span class="price-forecast__dot">·</span>'
-      + '<span class="price-forecast__tokens">~' + formatNumber(forecast.tokens.in, 0) + ' / ' + formatNumber(forecast.tokens.out, 0) + ' ток</span>'
+      + '<span class="price-forecast__tokens">~' + formatNumber(forecast.tokens.in, 0)
+      + ' / ' + formatNumber(forecast.tokens.out, 0) + ' ток</span>'
       + '<span class="price-forecast__dot">·</span>'
       + '<span class="price-forecast__rub">≈ ' + formatNumber(forecast.amount, 2) + ' ' + (forecast.symbol || '₽') + '</span>';
     window.DFUI.setForecast(html);
@@ -319,19 +428,9 @@ function updateForecast(tokensIn = 900, tokensOut = 700) {
 }
 
 function renderCurrentView() {
-  if (app.view === 'curator') {
-    renderCurator();
-    return;
-  }
-
   if (app.view === 'chat') {
-    const feed = $('chatFeed');
-    if (!feed) return;
-    if (!app.chat) {
-      feed.innerHTML = '<div class="feed-note">Чат ещё не готов: проверь шлюз в «Ключи» и загляни в Мастер старта.</div>';
-      return;
-    }
-    renderChat(feed, app.chat, { ui: window.DFUI || null, onNotice: notify });
+    renderChatPane();
+    bindWelcome();
     return;
   }
 
@@ -369,7 +468,7 @@ function renderCurrentView() {
         onActiveGateway: setActiveGateway,
         getActiveGatewayId: () => app.gatewayId,
         economy: app.economy,
-        onOpenCurator: () => showView('curator'),
+        onOpenCurator: () => openCurator(),
         onChanged: async () => {
           await reloadContext();
           showView('keys');
@@ -380,7 +479,7 @@ function renderCurrentView() {
         onNotice: notify,
         onActiveProject: setActiveProject,
         getActiveProjectId: () => app.projectId,
-        onOpenCurator: () => showView('curator'),
+        onOpenCurator: () => openCurator(),
         gatewayId: app.gatewayId
       });
     } else if (app.view === 'pult') {
@@ -404,13 +503,18 @@ async function handleSend(text) {
   }
   if (app.view !== 'chat') showView('chat');
   if (!app.gateway) {
-    notify('Сначала добавь AI-шлюз в «Ключи»');
+    notify('Сначала добавь AI-шлюз — открою «Ключи»');
     showView('keys');
     return;
   }
+  if (!app.projectId) {
+    notify('Сначала создай проект: открою Мастера старта');
+    openCurator();
+    return;
+  }
   if (!app.chat) {
-    notify('Чат не инициализирован — открой Мастер старта');
-    showView('curator');
+    notify('Чат не инициализирован — открою Мастера старта');
+    openCurator();
     return;
   }
 
@@ -452,7 +556,10 @@ function handleRoom(room) {
 }
 
 function handleDirect(on) {
-  if (!app.chat) return;
+  if (!app.chat) {
+    if (on) openCurator();
+    return;
+  }
   app.direct = Boolean(on);
   app.chat.setRoom(app.direct ? 'direct' : 'theorist');
   if (app.direct) notify(CHANNEL_META.direct.hint);
@@ -533,7 +640,7 @@ async function handleAction(action) {
 async function handleDrawer(target) {
   try {
     if (target === 'curator') {
-      showView('curator');
+      openCurator();
     } else if (target === 'pult') {
       showView('pult');
     } else if (target === 'snapshots') {
@@ -546,7 +653,7 @@ async function handleDrawer(target) {
       window.DFUI.openModal('О сборке', '<p class="modal-text">DualForge AI · v' + APP_VERSION
         + '<br>Модули: db, net, github, ai, parser, doctor, economy, settings-ui, chat-ui, modals, onboarding, app.'
         + '<br>APK собирается в GitHub Actions (assembleDebug) и лежит в Artifacts.'
-        + '<br>Чувствительные данные (ключи, токены) маскируются перед логированием.</p>', [{ label: 'Закрыть', close: true }]);
+        + '<br>Ключи и токены маскируются перед любым логированием.</p>', [{ label: 'Закрыть', close: true }]);
     } else {
       showView(target);
     }
@@ -596,6 +703,10 @@ export function bindUi() {
 
   document.addEventListener('keydown', (event) => {
     if (event.key !== 'Escape') return;
+    if (isCuratorOpen()) {
+      closeCurator();
+      return;
+    }
     const modal = $('modalRoot');
     const drawer = $('drawer');
     if (modal && !modal.hidden) return;
@@ -635,7 +746,7 @@ export async function hydrate() {
 
   if (!gateway) {
     showView('keys');
-    notify('Начни с «Ключей»: выбери площадку и вставь ключ. Или пройди Мастера старта');
+    notify('Начни с «Ключей»: выбери площадку и вставь ключ');
   } else if (!project) {
     showView('chat');
     notify('Мастер старта подскажет шаги: GitHub, память, идея');
@@ -654,6 +765,8 @@ export function boot() {
   }
   try {
     ensureHost();
+    ensureCuratorOverlay();
+    bindWelcome();
   } catch (error) {
     report('boot', error, 'host');
   }
