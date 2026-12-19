@@ -1,8 +1,7 @@
 /**
  * DualForge AI — economy.js
- * Шаблоны популярных AI-площадок («Быстрый выбор»), валюты и курс,
- * Блок А (5 ИИ-модулей), Блок Б (4 тарифа), прогноз цены и фактические траты.
- * Пустые строки моделей не блокируют сохранение: подставляется deepseek-v4.1-flash-1017 (0.4 / 80).
+ * Шаблоны AI-площадок, валюты, Блок А (5 ИИ-модулей), Блок Б (4 тарифа),
+ * раздельный учёт расходов по 4 режимам и общий итог по проекту.
  */
 
 import { now, getGateway, saveGateway, getProject, accountUsage } from './db.js';
@@ -10,6 +9,14 @@ import { estimateRub } from './ai.js';
 
 export const TARIFF_ORDER = Object.freeze(['econom', 'expert', 'pro', 'master']);
 export const MODULE_ORDER = Object.freeze(['theorist', 'technician', 'direct', 'router', 'doctor']);
+export const MODE_KEYS = Object.freeze(['theorist', 'technician', 'direct', 'doctor']);
+
+export const MODE_LABELS = Object.freeze({
+  theorist: 'Теоретик',
+  technician: 'Техник',
+  direct: 'Прямой режим',
+  doctor: 'Доктор'
+});
 
 export const TARIFF_LABELS = Object.freeze({
   econom: 'Эконом',
@@ -61,13 +68,9 @@ export const ECONOMY_DEFAULTS = Object.freeze({
 
 export const PLATFORM_TEMPLATES = Object.freeze({
   aitunnel: {
-    id: 'aitunnel',
-    label: 'AITUNNEL',
-    provider: 'aitunnel',
-    baseUrl: 'https://api.aitunnel.ru/v1',
-    currency: 'RUB',
-    rubMode: true,
-    note: 'Российский шлюз, цены в рублях. Ключ вида sk-... Работает с reasoning-моделями.',
+    id: 'aitunnel', label: 'AITUNNEL', provider: 'aitunnel',
+    baseUrl: 'https://api.aitunnel.ru/v1', currency: 'RUB', rubMode: true,
+    note: 'Российский шлюз, цены в рублях. Ключ вида sk-... Поддерживает reasoning-модели.',
     models: [
       { id: 'deepseek-v4.1-flash-1017', priceIn: 0.4, priceOut: 80 },
       { id: 'qwen3-coder-next', priceIn: 1.5, priceOut: 6 },
@@ -81,20 +84,13 @@ export const PLATFORM_TEMPLATES = Object.freeze({
       master: { model: 'claude-sonnet-5.5', priceIn: 30, priceOut: 150, reserve: 1.4 }
     },
     modules: {
-      theorist: 'deepseek-v4.1-flash-1017',
-      technician: 'qwen3-coder-next',
-      direct: 'qwen4-max',
-      router: 'deepseek-v4.1-flash-1017',
-      doctor: 'claude-sonnet-5.5'
+      theorist: 'deepseek-v4.1-flash-1017', technician: 'qwen3-coder-next',
+      direct: 'qwen4-max', router: 'deepseek-v4.1-flash-1017', doctor: 'claude-sonnet-5.5'
     }
   },
   polza: {
-    id: 'polza',
-    label: 'Polza AI',
-    provider: 'polza',
-    baseUrl: 'https://api.polza.ai/api/v1',
-    currency: 'RUB',
-    rubMode: true,
+    id: 'polza', label: 'Polza AI', provider: 'polza',
+    baseUrl: 'https://api.polza.ai/api/v1', currency: 'RUB', rubMode: true,
     note: 'Российская площадка, цены в рублях. Модели с префиксами провайдеров.',
     models: [
       { id: 'deepseek-v3.2', priceIn: 0.6, priceOut: 2.2 },
@@ -109,20 +105,13 @@ export const PLATFORM_TEMPLATES = Object.freeze({
       master: { model: 'claude-sonnet-5.5', priceIn: 28, priceOut: 140, reserve: 1.4 }
     },
     modules: {
-      theorist: 'deepseek-v3.2',
-      technician: 'qwen3-coder-plus',
-      direct: 'gpt-5.1-mini',
-      router: 'deepseek-v3.2',
-      doctor: 'claude-sonnet-5.5'
+      theorist: 'deepseek-v3.2', technician: 'qwen3-coder-plus',
+      direct: 'gpt-5.1-mini', router: 'deepseek-v3.2', doctor: 'claude-sonnet-5.5'
     }
   },
   proxyapi: {
-    id: 'proxyapi',
-    label: 'ProxyAPI',
-    provider: 'proxyapi',
-    baseUrl: 'https://api.proxyapi.ru/openai/v1',
-    currency: 'RUB',
-    rubMode: true,
+    id: 'proxyapi', label: 'ProxyAPI', provider: 'proxyapi',
+    baseUrl: 'https://api.proxyapi.ru/openai/v1', currency: 'RUB', rubMode: true,
     note: 'OpenAI-совместимый шлюз в рублях. Подходит для gpt-* и claude-* моделей.',
     models: [
       { id: 'gpt-5.1-mini', priceIn: 1.8, priceOut: 7.2 },
@@ -137,20 +126,13 @@ export const PLATFORM_TEMPLATES = Object.freeze({
       master: { model: 'claude-sonnet-5.5', priceIn: 30, priceOut: 150, reserve: 1.4 }
     },
     modules: {
-      theorist: 'gpt-5.1-mini',
-      technician: 'o4-mini',
-      direct: 'gpt-5.1',
-      router: 'gpt-5.1-mini',
-      doctor: 'claude-sonnet-5.5'
+      theorist: 'gpt-5.1-mini', technician: 'o4-mini',
+      direct: 'gpt-5.1', router: 'gpt-5.1-mini', doctor: 'claude-sonnet-5.5'
     }
   },
   openrouter: {
-    id: 'openrouter',
-    label: 'OpenRouter',
-    provider: 'openrouter',
-    baseUrl: 'https://openrouter.ai/api/v1',
-    currency: 'USD',
-    rubMode: false,
+    id: 'openrouter', label: 'OpenRouter', provider: 'openrouter',
+    baseUrl: 'https://openrouter.ai/api/v1', currency: 'USD', rubMode: false,
     note: 'Цены в долларах, модели с префиксом провайдера: deepseek/..., anthropic/...',
     models: [
       { id: 'deepseek/deepseek-chat-v3.2', priceIn: 0.3, priceOut: 1.2 },
@@ -165,21 +147,14 @@ export const PLATFORM_TEMPLATES = Object.freeze({
       master: { model: 'anthropic/claude-sonnet-5.5', priceIn: 3, priceOut: 15, reserve: 1.4 }
     },
     modules: {
-      theorist: 'deepseek/deepseek-chat-v3.2',
-      technician: 'qwen/qwen3-coder-next',
-      direct: 'openai/gpt-5.1',
-      router: 'deepseek/deepseek-chat-v3.2',
-      doctor: 'anthropic/claude-sonnet-5.5'
+      theorist: 'deepseek/deepseek-chat-v3.2', technician: 'qwen/qwen3-coder-next',
+      direct: 'openai/gpt-5.1', router: 'deepseek/deepseek-chat-v3.2', doctor: 'anthropic/claude-sonnet-5.5'
     }
   },
   google: {
-    id: 'google',
-    label: 'Google AI Studio',
-    provider: 'google',
-    baseUrl: 'https://generativelanguage.googleapis.com/v1beta/openai/',
-    currency: 'USD',
-    rubMode: false,
-    note: 'OpenAI-совместимый вход Google. Цены в долларах, модели gemini-2.5-flash / gemini-2.5-pro.',
+    id: 'google', label: 'Google AI Studio', provider: 'google',
+    baseUrl: 'https://generativelanguage.googleapis.com/v1beta/openai/', currency: 'USD', rubMode: false,
+    note: 'OpenAI-совместимый вход Google. Цены в долларах: gemini-2.5-flash / gemini-2.5-pro.',
     models: [
       { id: 'gemini-2.5-flash', priceIn: 0.3, priceOut: 2.5 },
       { id: 'gemini-2.5-pro', priceIn: 1.25, priceOut: 10 }
@@ -191,20 +166,13 @@ export const PLATFORM_TEMPLATES = Object.freeze({
       master: { model: 'gemini-2.5-pro', priceIn: 1.25, priceOut: 10, reserve: 1.4 }
     },
     modules: {
-      theorist: 'gemini-2.5-flash',
-      technician: 'gemini-2.5-flash',
-      direct: 'gemini-2.5-pro',
-      router: 'gemini-2.5-flash',
-      doctor: 'gemini-2.5-pro'
+      theorist: 'gemini-2.5-flash', technician: 'gemini-2.5-flash',
+      direct: 'gemini-2.5-pro', router: 'gemini-2.5-flash', doctor: 'gemini-2.5-pro'
     }
   },
   custom: {
-    id: 'custom',
-    label: 'Свой вариант',
-    provider: 'custom',
-    baseUrl: '',
-    currency: 'RUB',
-    rubMode: true,
+    id: 'custom', label: 'Свой вариант', provider: 'custom',
+    baseUrl: '', currency: 'RUB', rubMode: true,
     note: 'Чистые поля: впиши любой OpenAI-совместимый Base URL, модели и цены вручную.',
     models: [],
     tariffs: {
@@ -236,18 +204,33 @@ export function platformCatalog(id) {
   return platformTemplate(id).models.slice();
 }
 
+export function blankModeSpend() {
+  return { rub: 0, tokensIn: 0, tokensOut: 0, requests: 0, chats: 0 };
+}
+
+export function normalizeModeSpend(raw = {}) {
+  const src = raw && typeof raw === 'object' ? raw : {};
+  const out = {};
+  for (const mode of MODE_KEYS) {
+    const item = src[mode] && typeof src[mode] === 'object' ? src[mode] : {};
+    out[mode] = {
+      rub: Number(item.rub) || 0,
+      tokensIn: Number(item.tokensIn) || 0,
+      tokensOut: Number(item.tokensOut) || 0,
+      requests: Number(item.requests) || 0,
+      chats: Number(item.chats) || 0
+    };
+  }
+  return out;
+}
+
 export function normalizeModules(raw = {}) {
   const src = raw && typeof raw === 'object' ? raw : {};
   const out = {};
   for (const id of MODULE_ORDER) {
     const item = src[id];
     const value = String(item && typeof item === 'object' ? item.model : (item || '')).trim();
-    out[id] = {
-      id,
-      label: MODULE_META[id].label,
-      sub: MODULE_META[id].sub,
-      model: value || FALLBACK_MODEL
-    };
+    out[id] = { id, label: MODULE_META[id].label, sub: MODULE_META[id].sub, model: value || FALLBACK_MODEL };
   }
   return out;
 }
@@ -289,6 +272,7 @@ export function normalizeEconomy(raw = {}) {
     templateId: PLATFORM_TEMPLATES[String(src.templateId || '')] ? String(src.templateId) : ECONOMY_DEFAULTS.templateId,
     tariffs: normalizeTariffs(src.tariffs),
     modules: normalizeModules(src.modules),
+    spendModes: normalizeModeSpend(src.spendModes),
     updatedAt: Number(src.updatedAt) || 0
   };
 }
@@ -466,6 +450,47 @@ export function createEconomy(deps = {}) {
     substitutes: []
   };
 
+  const moneyOptions = () => ({
+    currency: state.economy.currency,
+    rate: state.economy.rate,
+    rubMode: state.economy.rubMode
+  });
+
+  function modeSummary(modeId) {
+    const mode = MODE_KEYS.includes(modeId) ? modeId : 'theorist';
+    const item = state.economy.spendModes[mode] || blankModeSpend();
+    const tokens = (Number(item.tokensIn) || 0) + (Number(item.tokensOut) || 0);
+    const raw = mode === 'doctor'
+      ? Number((state.project && state.project.spend && state.project.spend.doctor) || item.rub) || item.rub
+      : item.rub;
+    return {
+      mode,
+      label: MODE_LABELS[mode],
+      rub: Number(item.rub) || 0,
+      projectRub: Number(raw) || 0,
+      rubText: formatMoney(item.rub, moneyOptions()),
+      tokens,
+      tokensIn: Number(item.tokensIn) || 0,
+      tokensOut: Number(item.tokensOut) || 0,
+      requests: Number(item.requests) || 0,
+      chats: Number(item.chats) || 0
+    };
+  }
+
+  function projectTotal() {
+    const spend = state.project && state.project.spend ? state.project.spend : state.spend;
+    const total = Number(spend && spend.total) || 0;
+    const modesSum = MODE_KEYS.reduce((acc, mode) => acc + (Number(state.economy.spendModes[mode].rub) || 0), 0);
+    const rub = Math.max(total, Number(modesSum.toFixed(6)));
+    return {
+      rub,
+      rubText: formatMoney(rub, moneyOptions()),
+      doctor: Number(spend && spend.doctor) || 0,
+      requests: Number(spend && spend.requests) || 0,
+      modes: MODE_KEYS.map((mode) => modeSummary(mode))
+    };
+  }
+
   function getState() {
     return {
       loaded: state.loaded,
@@ -475,6 +500,8 @@ export function createEconomy(deps = {}) {
       spend: state.spend,
       substitutes: state.substitutes.slice(),
       template: platformTemplate(state.economy.templateId),
+      modes: MODE_KEYS.map((mode) => modeSummary(mode)),
+      total: projectTotal(),
       summary: spendSummary(state.project, {
         limitRub: state.economy.limitRub,
         warnAt: state.economy.warnAt,
@@ -505,6 +532,12 @@ export function createEconomy(deps = {}) {
     if (state.gatewayId) await saveGateway({ id: state.gatewayId, economy: state.economy });
     emit('economy:saved', { note: empties.length ? 'подставлено: ' + empties.join(', ') : '' });
     return getState();
+  }
+
+  async function persistQuiet() {
+    try {
+      if (state.gatewayId) await saveGateway({ id: state.gatewayId, economy: state.economy });
+    } catch (_) { /* счётчики не должны ломать чат */ }
   }
 
   function setCurrency(code) {
@@ -591,15 +624,50 @@ export function createEconomy(deps = {}) {
     });
   }
 
-  async function record(rub, kind = 'total') {
-    if (!state.projectId) return null;
-    const project = await accountUsage(state.projectId, { rub: Number(rub) || 0, kind, requests: 1 });
-    if (project) {
-      state.project = project;
-      state.spend = project.spend || state.spend;
+  async function record(rub, kind = 'total', usage = {}) {
+    const amount = Number(rub) || 0;
+    const tokensIn = Number(usage.tokensIn ?? usage.prompt_tokens) || 0;
+    const tokensOut = Number(usage.tokensOut ?? usage.completion_tokens) || 0;
+    const requests = Number(usage.requests) || 1;
+    const mode = MODE_KEYS.includes(kind) ? kind : null;
+
+    if (mode) {
+      const current = state.economy.spendModes[mode] || blankModeSpend();
+      state.economy.spendModes[mode] = {
+        rub: Number((current.rub + amount).toFixed(6)),
+        tokensIn: current.tokensIn + tokensIn,
+        tokensOut: current.tokensOut + tokensOut,
+        requests: current.requests + requests,
+        chats: current.chats
+      };
+      await persistQuiet();
     }
-    emit('economy:spend', { note: String(rub) });
-    return state.spend;
+
+    if (state.projectId) {
+      const project = await accountUsage(state.projectId, {
+        rub: amount,
+        kind: mode === 'doctor' ? 'doctor' : 'total',
+        requests,
+        tokensIn,
+        tokensOut
+      }).catch(() => null);
+      if (project) {
+        state.project = project;
+        state.spend = project.spend || state.spend;
+      }
+    }
+
+    emit('economy:spend', { note: (mode || 'total') + ':' + amount });
+    return { mode: modeSummary(mode || 'theorist'), total: projectTotal() };
+  }
+
+  async function noteChat(modeId) {
+    const mode = MODE_KEYS.includes(modeId) ? modeId : 'theorist';
+    const current = state.economy.spendModes[mode] || blankModeSpend();
+    state.economy.spendModes[mode] = { ...current, chats: current.chats + 1 };
+    await persistQuiet();
+    emit('economy:chat', { note: mode });
+    return state.economy.spendModes[mode];
   }
 
   function resolveModel(moduleId = 'technician', tariffId = 'expert') {
@@ -621,6 +689,9 @@ export function createEconomy(deps = {}) {
     applyRecommendations,
     forecast,
     record,
+    noteChat,
+    modeSummary,
+    projectTotal,
     resolveModel,
     summary: () => getState().summary
   };
@@ -634,11 +705,11 @@ export function renderTemplatePicker(root, eco, options = {}) {
   const { onNotice = () => {}, onApply = null } = options;
 
   const draw = () => {
-    const s = eco.getState();
-    const current = s.template;
-    const optionsHtml = PLATFORM_KEYS.map((key) => {
+    const shell = eco.getState();
+    const current = shell.template;
+    const choices = PLATFORM_KEYS.map((key) => {
       const tpl = PLATFORM_TEMPLATES[key];
-      return '<option value="' + esc(tpl.id) + '"' + (s.economy.templateId === tpl.id ? ' selected' : '') + '>' + esc(tpl.label) + '</option>';
+      return '<option value="' + esc(tpl.id) + '"' + (shell.economy.templateId === tpl.id ? ' selected' : '') + '>' + esc(tpl.label) + '</option>';
     }).join('');
 
     const models = current.models.length
@@ -651,14 +722,14 @@ export function renderTemplatePicker(root, eco, options = {}) {
       + '<div class="template-bar__head"><b>Быстрый выбор площадки</b>'
       + '<span class="template-bar__badge">' + esc(current.label) + '</span></div>'
       + '<label class="field"><span class="field__label">Шаблон AI-площадки</span>'
-      + '<select id="dfTemplateSelect">' + optionsHtml + '</select></label>'
+      + '<select id="dfTemplateSelect">' + choices + '</select></label>'
       + '<p class="template-bar__hint">' + esc(current.note) + '</p>'
       + '<div class="template-bar__row">'
       + '<button class="ghost-btn" type="button" data-act="apply-template">Подставить шаблон в поля</button>'
       + '<span class="template-bar__url">' + esc(current.baseUrl || 'свой URL — заполни вручную') + '</span>'
       + '</div>'
       + '<div class="template-bar__models">' + models + '</div>'
-      + '<p class="template-bar__hint">Подстановка срабатывает только по нажатию. После этого любое поле можно править руками — сохранение ничего не перезапишет.</p>'
+      + '<p class="template-bar__hint">Подстановка срабатывает только по нажатию. Дальше любое поле можно править руками — сохранение ничего не перезапишет.</p>'
       + '</section>';
   };
 
@@ -675,7 +746,7 @@ export function renderTemplatePicker(root, eco, options = {}) {
       try {
         if (typeof onApply === 'function') await onApply(templateId);
         else await eco.applyTemplateToGateway(templateId);
-        onNotice('Шаблон применён: ' + platformTemplate(templateId).label);
+        onNotice('Шаблон применён: ' + platformTemplate(templateId).label, 'ok');
         draw();
       } catch (error) {
         onNotice(String((error && error.message) || error), 'error');
@@ -691,15 +762,14 @@ export function renderTemplatePicker(root, eco, options = {}) {
 
 export function renderEconomy(root, eco, options = {}) {
   if (!root) throw new Error('renderEconomy: нужен корневой элемент');
-  const { onNotice = () => {}, showTemplates = false } = options;
+  const { onNotice = () => {}, showTemplates = false, activeMode = 'technician' } = options;
   const preview = { tariffId: 'expert', tokensIn: 900, tokensOut: 700, html: '' };
 
   const draw = () => {
-    const s = eco.getState();
-    const e = s.economy;
+    const shell = eco.getState();
+    const e = shell.economy;
     const meta = resolveCurrency(e.currency);
     const symbol = e.rubMode ? CURRENCIES.RUB.symbol : meta.symbol;
-    const money = (value) => formatMoney(value, { currency: e.currency, rate: e.rate, rubMode: e.rubMode });
 
     const currencyButtons = Object.values(CURRENCIES).map((item) =>
       '<button class="ghost-btn' + (e.currency === item.code ? ' is-active' : '') + '" type="button" data-currency="' + item.code + '">'
@@ -725,26 +795,42 @@ export function renderEconomy(root, eco, options = {}) {
         + '<input type="number" min="0" step="0.01" data-field="priceIn" value="' + esc(item.priceIn) + '"></label>'
         + '<label class="field"><span class="field__label">Цена выхода за 1M, ' + esc(symbol) + '</span>'
         + '<input type="number" min="0" step="0.01" data-field="priceOut" value="' + esc(item.priceOut) + '"></label>'
-        + '<label class="field"><span class="field__label">Коэффициент запаса на правки</span>'
+        + '<label class="field"><span class="field__label">Коэффициент запаса</span>'
         + '<input type="number" min="1" max="3" step="0.05" data-field="reserve" value="' + esc(item.reserve) + '"></label>'
         + '</article>';
     }).join('');
 
-    const forecastOptions = TARIFF_ORDER.map((id) =>
+    const modes = MODE_KEYS.map((mode) => {
+      const item = shell.modes.find((entry) => entry.mode === mode) || mockMode(mode);
+      const isActive = mode === activeMode;
+      return '<div class="mode-row" data-mode-row="' + mode + '" style="display:flex;flex-direction:column;gap:2px;padding:9px 10px;border-radius:10px;'
+        + 'background:' + (isActive ? 'rgba(91,140,255,.10)' : '#161C26') + ';border:1px solid ' + (isActive ? 'rgba(91,140,255,.42)' : '#18202C') + '">'
+        + '<b style="font-size:12.5px;color:' + (isActive ? '#8FB0FF' : '#E9EFF8') + '">' + esc(MODE_LABELS[mode]) + (isActive ? ' · активный' : '') + '</b>'
+        + '<span style="font:11px/1.45 ui-monospace,monospace;color:#9BA8BC">'
+        + 'токены: ' + formatNumber(item.tokens, 0) + ' (вход ' + formatNumber(item.tokensIn, 0) + ' / выход ' + formatNumber(item.tokensOut, 0) + ')'
+        + ' · ' + esc(item.rubText) + ' · запросов: ' + formatNumber(item.requests, 0) + ' · чатов: ' + formatNumber(item.chats, 0)
+        + '</span></div>';
+    }).join('');
+
+    const forecastChoices = TARIFF_ORDER.map((id) =>
       '<option value="' + id + '"' + (preview.tariffId === id ? ' selected' : '') + '>' + esc(e.tariffs[id].label) + '</option>'
     ).join('');
 
     const current = eco.forecast(preview);
     if (!preview.html) preview.html = current.text;
 
-    const substitutes = s.substitutes && s.substitutes.length
-      ? '<p class="panel__hint">Пустые строки заменены на ' + esc(FALLBACK_MODEL) + ' (' + esc(FALLBACK_PRICING.priceIn) + ' / ' + esc(FALLBACK_PRICING.priceOut) + '): ' + esc(s.substitutes.join(', ')) + '</p>'
+    const substitutes = shell.substitutes && shell.substitutes.length
+      ? '<p class="panel__hint">Пустые строки заменены на ' + esc(FALLBACK_MODEL) + ' (' + esc(FALLBACK_PRICING.priceIn) + ' / ' + esc(FALLBACK_PRICING.priceOut) + '): ' + esc(shell.substitutes.join(', ')) + '</p>'
       : '<p class="panel__hint">Пустое поле модели не блокирует сохранение — подставится ' + esc(FALLBACK_MODEL) + ' (' + esc(FALLBACK_PRICING.priceIn) + ' / ' + esc(FALLBACK_PRICING.priceOut) + ').</p>';
 
     root.innerHTML = '<section class="economy">'
       + '<header class="economy__head"><h2>Экономика, модули и тарифы</h2>'
-      + '<span class="economy__badge economy__badge--' + esc(s.summary.level) + '">' + esc(s.summary.level) + '</span></header>'
+      + '<span class="economy__badge economy__badge--' + esc(shell.summary.level) + '">' + esc(shell.summary.level) + '</span></header>'
       + (showTemplates ? '<div id="dfEcoTemplates"></div>' : '')
+      + '<div class="panel" style="border-color:rgba(91,140,255,.35)">'
+      + '<div class="panel__head"><h3 class="panel__title">Расход по режимам</h3>'
+      + '<span class="economy__badge">Всего по проекту: ' + esc(shell.total.rubText) + '</span></div>'
+      + '<div style="display:flex;flex-direction:column;gap:6px">' + modes + '</div></div>'
       + '<div class="economy__currency">' + currencyButtons + '</div>'
       + '<div class="form-grid form-grid--two">'
       + '<label class="field"><span class="field__label">Курс USD к ₽</span>'
@@ -756,29 +842,24 @@ export function renderEconomy(root, eco, options = {}) {
       + '</div>'
       + '<div class="economy__row"><button class="ghost-btn" type="button" data-act="rubmode">Цены в рублях: ' + (e.rubMode ? 'вкл' : 'выкл') + '</button>'
       + '<span class="economy__hint">' + esc(meta.label) + ' · символ ' + esc(symbol) + '</span></div>'
-
       + '<div class="panel"><div class="panel__head"><h3 class="panel__title">Блок А — 5 ИИ-модулей</h3>'
       + '<span class="keys-view__badge">своя строка каждому</span></div>'
       + '<div class="modules-block">' + modules + '</div></div>'
-
       + '<div class="panel"><div class="panel__head"><h3 class="panel__title">Блок Б — 4 тарифа</h3>'
       + '<span class="keys-view__badge">полностью редактируемые</span></div>'
       + '<div class="tariff-grid">' + tariffs + '</div>'
       + substitutes + '</div>'
-
       + '<div class="economy__forecast">'
       + '<label class="field" style="flex:0 0 120px"><span class="field__label">Тариф прогноза</span>'
-      + '<select id="ecoForecastTariff">' + forecastOptions + '</select></label>'
+      + '<select id="ecoForecastTariff">' + forecastChoices + '</select></label>'
       + '<label class="field" style="flex:0 0 100px"><span class="field__label">Вход, ток</span>'
       + '<input type="number" min="0" step="50" id="ecoIn" value="' + esc(preview.tokensIn) + '"></label>'
       + '<label class="field" style="flex:0 0 100px"><span class="field__label">Выход, ток</span>'
       + '<input type="number" min="0" step="50" id="ecoOut" value="' + esc(preview.tokensOut) + '"></label>'
       + '<b id="ecoForecast">' + esc(preview.html) + '</b></div>'
-
-      + '<div class="economy__spend">Всего потрачено: ' + esc(s.summary.totalText)
-      + ' · Из них на лечение ошибок: ' + esc(s.summary.doctorText)
-      + ' · Лимит: ' + esc(s.summary.limitText) + '</div>'
-
+      + '<div class="economy__spend">Всего потрачено: ' + esc(shell.summary.totalText)
+      + ' · Из них на лечение ошибок: ' + esc(shell.summary.doctorText)
+      + ' · Лимит: ' + esc(shell.summary.limitText) + '</div>'
       + '<div class="economy__row">'
       + '<button class="ghost-btn" type="button" data-act="recommend">Подставить рекомендации под шлюз</button>'
       + '<button class="send-btn" type="button" data-act="save">Сохранить модули и тарифы</button>'
@@ -788,11 +869,21 @@ export function renderEconomy(root, eco, options = {}) {
 
     if (showTemplates) {
       const host = root.querySelector('#dfEcoTemplates');
-      if (host && typeof renderTemplatePicker === 'function') {
-        renderTemplatePicker(host, eco, { onNotice });
-      }
+      if (host) renderTemplatePicker(host, eco, { onNotice });
     }
   };
+
+  const mockMode = (mode) => ({
+    mode,
+    label: MODE_LABELS[mode],
+    rub: 0,
+    rubText: formatNumber(0, 2) + ' ' + CURRENCIES.RUB.symbol,
+    tokens: 0,
+    tokensIn: 0,
+    tokensOut: 0,
+    requests: 0,
+    chats: 0
+  });
 
   if (!root.__dfEconomyBound) {
     root.__dfEconomyBound = true;
@@ -819,11 +910,11 @@ export function renderEconomy(root, eco, options = {}) {
         } else if (act === 'recommend') {
           const templateId = eco.getState().economy.templateId;
           await eco.applyTemplateToGateway(templateId);
-          onNotice('Рекомендации применены: ' + platformTemplate(templateId).label);
+          onNotice('Рекомендации применены: ' + platformTemplate(templateId).label, 'ok');
           draw();
         } else if (act === 'save') {
-          const res = await eco.persist();
-          onNotice(res.substitutes.length ? 'Сохранено, пустые поля заменены' : 'Модули и тарифы сохранены');
+          const result = await eco.persist();
+          onNotice(result.substitutes.length ? 'Сохранено, пустые поля заменены' : 'Модули и тарифы сохранены', 'ok');
           draw();
         }
       } catch (error) {
