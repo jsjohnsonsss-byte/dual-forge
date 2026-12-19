@@ -1,7 +1,7 @@
 /**
  * DualForge AI — github.js
- * GitHub REST API v3 через universalFetch (net.js).
- * Все методы чтения толерантны к 404 и 409 (пустой репозиторий).
+ * GitHub REST API v3 через universalFetch. Все чтения толерантны к 404 и 409 (пустой репозиторий).
+ * Сброс проекта всегда оставляет ветку живой: базовые файлы памяти коммитятся тем же коммитом.
  */
 
 import { universalFetch, redactSecrets } from './net.js';
@@ -110,6 +110,12 @@ export function patchArchitectureDoc(doc, files, meta = {}) {
   return `${base}\n\n## Дерево файлов\n\n${TREE_START}\n${section}\n${TREE_END}\n`;
 }
 
+export const INITIAL_SEEDS = Object.freeze({
+  'ARCHITECTURE.md': '# ARCHITECTURE.md\n\n## Назначение\n\nКарта модулей проекта DualForge AI. Текстовые описания модулей сохраняются вручную.\n\n## Дерево файлов\n\n<!-- DF:TREE:START -->\n- (пока нет файлов)\n<!-- DF:TREE:END -->\n',
+  'DEVLOG.md': '# DEVLOG.md\n\n## Журнал разработки\n\n- Проект инициализирован чистым листом.\n',
+  '.ai-rules.md': '# .ai-rules.md\n\n- Модули ES6+ по 150–300 строк, без гигантских файлов.\n- Каждый файл выдаётся целиком, без заглушек.\n- Экспортируемые имена модулей не меняются.\n'
+});
+
 export function createGithub(config = {}) {
   const state = {
     token: String(config.token || '').trim(),
@@ -188,8 +194,29 @@ export function createGithub(config = {}) {
   }
 
   async function getRepo() {
-    const res = await request(repoPath(), { allowMissing: true });
+    const res = await request(repoPath());
     return res.ok ? res.data : null;
+  }
+
+  async function probeState() {
+    const repoRes = await request(repoPath());
+    if (repoRes.status === 401 || repoRes.status === 404) {
+      return { ok: false, reason: repoRes.status === 401 ? 'bad-token' : 'repo-not-found', empty: true, hasBranch: false };
+    }
+    if (!repoRes.ok) return { ok: false, reason: 'http-' + repoRes.status, empty: true, hasBranch: false };
+
+    const info = repoRes.data || {};
+    const branchRes = await request(repoPath(`/branches/${encodeURIComponent(state.branch)}`));
+    const hasBranch = branchRes.ok && !!branchRes.data;
+    const empty = !hasBranch || Number(info.size) === 0;
+    return {
+      ok: true,
+      empty,
+      hasBranch,
+      defaultBranch: info.default_branch || null,
+      sizeKb: Number(info.size) || 0,
+      permissions: info.permissions || null
+    };
   }
 
   async function checkAccess() {
@@ -199,7 +226,7 @@ export function createGithub(config = {}) {
       reason: '', status: 0
     };
 
-    const repoRes = await request(repoPath(), { allowMissing: true });
+    const repoRes = await request(repoPath());
     result.status = repoRes.status;
     if (repoRes.status === 401) { result.reason = 'bad-token'; return result; }
     if (repoRes.status === 404) { result.reason = 'repo-not-found'; return result; }
@@ -214,7 +241,7 @@ export function createGithub(config = {}) {
     state.empty = result.empty;
 
     const pushAllowed = result.permissions ? result.permissions.push !== false : true;
-    const branchRes = await request(repoPath(`/branches/${encodeURIComponent(state.branch)}`), { allowMissing: true });
+    const branchRes = await request(repoPath(`/branches/${encodeURIComponent(state.branch)}`));
 
     if (branchRes.missing || !branchRes.ok) {
       result.ok = true;
@@ -235,7 +262,7 @@ export function createGithub(config = {}) {
   async function getFile(path, ref = state.branch) {
     const p = normalizeRepoPath(path);
     if (!p) return null;
-    const res = await request(repoPath(`/contents/${encodePath(p)}?ref=${encodeURIComponent(ref)}`), { allowMissing: true });
+    const res = await request(repoPath(`/contents/${encodePath(p)}?ref=${encodeURIComponent(ref)}`));
     if (res.missing || !res.ok || !res.data || Array.isArray(res.data)) return null;
     const content = res.data.content ? base64ToUtf8(res.data.content) : '';
     return {
@@ -271,7 +298,7 @@ export function createGithub(config = {}) {
   async function tryHead(path, ref = state.branch) {
     const p = normalizeRepoPath(path);
     if (!p) return { exists: false, empty: true, sha: null, status: 404 };
-    const res = await request(repoPath(`/contents/${encodePath(p)}?ref=${encodeURIComponent(ref)}`), { allowMissing: true });
+    const res = await request(repoPath(`/contents/${encodePath(p)}?ref=${encodeURIComponent(ref)}`));
     if (res.status === 409) return { exists: false, empty: true, sha: null, status: 409 };
     if (res.missing || !res.ok) return { exists: false, empty: false, sha: null, status: res.status };
     const data = res.data;
@@ -279,12 +306,14 @@ export function createGithub(config = {}) {
   }
 
   async function listTree(ref = state.branch) {
-    const branchRes = await request(repoPath(`/branches/${encodeURIComponent(ref)}`), { allowMissing: true });
+    const branchRes = await request(repoPath(`/branches/${encodeURIComponent(ref)}`));
     if (branchRes.missing || !branchRes.ok) return [];
+
     const headSha = branchRes.data && branchRes.data.commit && branchRes.data.commit.sha;
     const targets = [ref, state.branch, headSha].filter(Boolean);
+
     for (const target of targets) {
-      const res = await request(repoPath(`/git/trees/${encodeURIComponent(target)}?recursive=1`), { allowMissing: true });
+      const res = await request(repoPath(`/git/trees/${encodeURIComponent(target)}?recursive=1`));
       if (res.missing || !res.ok) continue;
       const tree = res.data && Array.isArray(res.data.tree) ? res.data.tree : null;
       if (tree) {
@@ -345,19 +374,25 @@ export function createGithub(config = {}) {
     return Array.from(map.values());
   }
 
-  async function commitViaTrees(list, message, branch) {
-    const refRes = await request(repoPath(`/git/ref/heads/${encodeURIComponent(branch)}`), { allowMissing: true });
-    if (refRes.missing || !refRes.ok) {
-      const committed = [];
-      for (const entry of list) {
-        if (entry.delete) committed.push(await deleteFile(entry.path, message, { branch }));
-        else committed.push(await putFile(entry.path, entry.text, message, { branch, sha: await getFileSha(entry.path, branch) || undefined }));
+  async function commitSequential(list, message, branch) {
+    const committed = [];
+    for (const entry of list) {
+      if (entry.delete) {
+        committed.push(await deleteFile(entry.path, message, { branch }));
+        continue;
       }
-      return { ok: true, mode: 'contents-fallback', committed, entries: list };
+      const sha = await getFileSha(entry.path, branch).catch(() => null);
+      committed.push(await putFile(entry.path, entry.text, message, { branch, sha: sha || undefined }));
     }
+    return { ok: true, mode: 'contents-fallback', committed, entries: list };
+  }
+
+  async function commitViaTrees(list, message, branch) {
+    const refRes = await request(repoPath(`/git/ref/heads/${encodeURIComponent(branch)}`));
+    if (refRes.missing || !refRes.ok) return commitSequential(list, message, branch);
 
     const headSha = refRes.data.object.sha;
-    const commitRes = await request(repoPath(`/git/commits/${headSha}`), { allowMissing: true });
+    const commitRes = await request(repoPath(`/git/commits/${headSha}`));
     const baseTree = commitRes.ok && commitRes.data && commitRes.data.tree ? commitRes.data.tree.sha : null;
 
     const treeEntries = [];
@@ -366,33 +401,38 @@ export function createGithub(config = {}) {
         treeEntries.push({ path: entry.path, mode: '100644', type: 'blob', sha: null });
         continue;
       }
-      const blobBody = { content: entry.base64 ? entry.text : utf8ToBase64(entry.text), encoding: 'base64' };
-      const blobRes = await request(repoPath('/git/blobs'), { method: 'POST', body: blobBody });
-      const blob = expect(blobRes, `blob ${entry.path}`);
+      const blobRes = await request(repoPath('/git/blobs'), {
+        method: 'POST',
+        body: { content: entry.base64 ? entry.text : utf8ToBase64(entry.text), encoding: 'base64' }
+      });
+      if (!blobRes.ok) return commitSequential(list, message, branch);
+      const blob = blobRes.data;
       treeEntries.push({ path: entry.path, mode: entry.mode, type: 'blob', sha: blob.sha });
     }
 
     const treeBody = { tree: treeEntries };
     if (baseTree) treeBody.base_tree = baseTree;
-    const tree = expect(await request(repoPath('/git/trees'), { method: 'POST', body: treeBody }), 'tree');
-    const commit = expect(
-      await request(repoPath('/git/commits'), { method: 'POST', body: { message, tree: tree.sha, parents: [headSha] } }),
-      'commit'
-    );
-    expect(
-      await request(repoPath(`/git/refs/heads/${encodeURIComponent(branch)}`), { method: 'PATCH', body: { sha: commit.sha, force: false } }),
-      'ref-update'
-    );
+    const treeRes = await request(repoPath('/git/trees'), { method: 'POST', body: treeBody });
+    if (!treeRes.ok) return commitSequential(list, message, branch);
+
+    const commitBody = { message, tree: treeRes.data.sha, parents: [headSha] };
+    const commitRes2 = await request(repoPath('/git/commits'), { method: 'POST', body: commitBody });
+    if (!commitRes2.ok) return commitSequential(list, message, branch);
+
+    const patchRes = await request(repoPath(`/git/refs/heads/${encodeURIComponent(branch)}`), {
+      method: 'PATCH',
+      body: { sha: commitRes2.data.sha, force: false }
+    });
 
     return {
       ok: true,
-      mode: 'trees',
-      sha: commit.sha,
-      tree: tree.sha,
-      url: commit.html_url || '',
+      mode: patchRes.ok ? 'trees' : 'trees-commit-only',
+      sha: commitRes2.data.sha,
+      tree: treeRes.data.sha,
+      url: commitRes2.data.html_url || '',
       entries: list,
-      files: list.filter((e) => !e.delete).map((e) => e.path),
-      removed: list.filter((e) => e.delete).map((e) => e.path)
+      files: list.filter((entry) => !entry.delete).map((entry) => entry.path),
+      removed: list.filter((entry) => entry.delete).map((entry) => entry.path)
     };
   }
 
@@ -432,26 +472,57 @@ export function createGithub(config = {}) {
     return { ...res, deleted: list };
   }
 
+  async function commitInitialSeeds(branch, message, seeds) {
+    const entries = Object.entries(seeds || INITIAL_SEEDS).map(([path, content]) => ({ path, content }));
+    const result = await commitEntries(entries, message || 'DualForge: инициализация памяти проекта', { branch });
+    return result;
+  }
+
   async function resetProjectToClean(initialFiles = {}, message = 'DualForge: сброс репозитория к чистому листу', options = {}) {
     const branch = options.branch || state.branch;
-    const seed = {};
-    for (const [rawPath, content] of Object.entries(initialFiles || {})) {
+    const seeds = {};
+    const provided = initialFiles && Object.keys(initialFiles).length ? initialFiles : INITIAL_SEEDS;
+    for (const [rawPath, content] of Object.entries(provided || {})) {
       const path = normalizeRepoPath(rawPath);
-      if (path) seed[path] = typeof content === 'string' ? content : String(content ?? '');
+      if (path) seeds[path] = typeof content === 'string' ? content : String(content ?? '');
     }
 
-    const current = await listAllPaths(branch);
+    const current = await listAllPaths(branch).catch(() => []);
     const entries = [];
-    for (const path of current) if (!(path in seed)) entries.push({ path, content: null, delete: true });
-    for (const [path, content] of Object.entries(seed)) entries.push({ path, content });
+    for (const path of current) if (!(path in seeds)) entries.push({ path, content: null, delete: true });
+    for (const [path, content] of Object.entries(seeds)) entries.push({ path, content });
 
-    if (!entries.length) return { ok: true, mode: 'noop', kept: Object.keys(seed), removed: [] };
-    const res = await commitEntries(entries, message, { branch });
+    let result = null;
+    if (entries.length) {
+      result = await commitEntries(entries, message, { branch }) || null;
+    } else {
+      result = await commitInitialSeeds(branch, message, seeds);
+    }
+
+    const stateAfter = await probeState().catch(() => null);
+    if (stateAfter && !stateAfter.hasBranch) {
+      result = await commitInitialSeeds(branch, message, seeds);
+    }
+
     return {
-      ...res,
-      kept: Object.keys(seed),
-      removed: entries.filter((e) => e.content === null).map((e) => e.path)
+      ...(result || {}),
+      ok: true,
+      kept: Object.keys(seeds),
+      removed: entries.filter((entry) => entry.content === null).map((entry) => entry.path),
+      branch
     };
+  }
+
+  async function ensureMemoryFiles(options = {}) {
+    const branch = options.branch || state.branch;
+    const existing = await getMemoryFiles(branch).catch(() => ({ files: {}, missing: MEMORY_FILES.slice() }));
+    const entries = [];
+    for (const path of MEMORY_FILES) {
+      if (!existing.files || !existing.files[path]) entries.push({ path, content: INITIAL_SEEDS[path] || '' });
+    }
+    if (!entries.length) return { committed: false, paths: [], reason: 'memory-exists' };
+    const result = await commitEntries(entries, options.message || 'DualForge: инициализация памяти проекта', { branch });
+    return { committed: true, paths: entries.map((entry) => entry.path), result };
   }
 
   async function updateArchitecture({ files = null, commit = false, message = 'DualForge: обновлено дерево ARCHITECTURE.md' } = {}) {
@@ -475,28 +546,26 @@ export function createGithub(config = {}) {
   }
 
   async function listRuns({ perPage = 10, workflow = '' } = {}) {
-    const suffix = workflow
-      ? `/actions/workflows/${encodeURIComponent(workflow)}/runs`
-      : '/actions/runs';
-    const res = await request(repoPath(`${suffix}?per_page=${Math.max(1, Math.min(100, perPage))}`), { allowMissing: true });
+    const suffix = workflow ? `/actions/workflows/${encodeURIComponent(workflow)}/runs` : '/actions/runs';
+    const res = await request(repoPath(`${suffix}?per_page=${Math.max(1, Math.min(100, perPage))}`));
     if (!res.ok) return [];
     const runs = res.data && Array.isArray(res.data.workflow_runs) ? res.data.workflow_runs : [];
     return runs.map(mapRun);
   }
 
   async function getRun(runId) {
-    const res = await request(repoPath(`/actions/runs/${encodeURIComponent(runId)}`), { allowMissing: true });
+    const res = await request(repoPath(`/actions/runs/${encodeURIComponent(runId)}`));
     return res.ok ? mapRun(res.data) : null;
   }
 
   async function getRunJobs(runId) {
-    const res = await request(repoPath(`/actions/runs/${encodeURIComponent(runId)}/jobs?per_page=50`), { allowMissing: true });
+    const res = await request(repoPath(`/actions/runs/${encodeURIComponent(runId)}/jobs?per_page=50`));
     if (!res.ok) return [];
     return res.data && Array.isArray(res.data.jobs) ? res.data.jobs : [];
   }
 
   async function getAnnotations(jobId) {
-    const res = await request(repoPath(`/check-runs/${encodeURIComponent(jobId)}/annotations`), { allowMissing: true });
+    const res = await request(repoPath(`/check-runs/${encodeURIComponent(jobId)}/annotations`));
     if (!res.ok) return [];
     return Array.isArray(res.data) ? res.data : [];
   }
@@ -530,18 +599,18 @@ export function createGithub(config = {}) {
 
     for (const job of jobs) {
       const broken = (job.steps || []).filter((step) => step && ['failure', 'timed_out', 'cancelled', 'action_required'].includes(step.conclusion));
-      jobSummaries.push({ id: job.id, name: job.name || '', conclusion: job.conclusion || '', failed: broken.map((s) => s.name) });
+      jobSummaries.push({ id: job.id, name: job.name || '', conclusion: job.conclusion || '', failed: broken.map((step) => step.name) });
       if (!broken.length) continue;
       for (const step of broken) failedSteps.push({ job: job.name || '', step: step.name || '', conclusion: step.conclusion, number: step.number });
       const list = await getAnnotations(job.id);
-      for (const ann of list) {
+      for (const annotation of list) {
         annotations.push({
           job: job.name || '',
-          level: ann.annotation_level || '',
-          path: ann.path || '',
-          line: ann.start_line || 0,
-          title: ann.title || '',
-          message: redactSecrets(String(ann.message || '').slice(0, 800))
+          level: annotation.annotation_level || '',
+          path: annotation.path || '',
+          line: annotation.start_line || 0,
+          title: annotation.title || '',
+          message: redactSecrets(String(annotation.message || '').slice(0, 800))
         });
       }
     }
@@ -580,6 +649,7 @@ export function createGithub(config = {}) {
     setToken(token) { state.token = String(token || '').trim(); },
     setBranch(branch) { state.branch = String(branch || 'main').trim() || 'main'; },
     getRepo,
+    probeState,
     checkAccess,
     getFile,
     getFileSha,
@@ -590,8 +660,10 @@ export function createGithub(config = {}) {
     putFile,
     deleteFile,
     commitEntries,
+    commitInitialSeeds,
     deleteMultipleFiles,
     resetProjectToClean,
+    ensureMemoryFiles,
     updateArchitecture,
     listRuns,
     getRun,
