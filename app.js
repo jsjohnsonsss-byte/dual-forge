@@ -1,21 +1,23 @@
 /**
  * DualForge AI — app.js
- * Главный контроллер: чистый чат с приветственной карточкой,
- * полноэкранный Мастер старта, 5 вкладок и Drawer.
- * Интерфейс привязывается до сети; любое исключение → красный баннер.
+ * Контроллер: 5 вкладок, Drawer, полноэкранный Мастер старта,
+ * ветки чатов в каждом режиме (включая Доктора), вставка ТЗ в поле ввода,
+ * раздельная статистика режимов + общий итог по проекту.
  */
 
-import { openDB, listGateways, getGateway, listProjects, getProject } from './db.js';
+import {
+  openDB, listGateways, getGateway, listProjects, getProject, saveProject
+} from './db.js';
 import { createGithub } from './github.js';
 import { createAi } from './ai.js';
 import { createDoctor, renderDoctor } from './doctor.js';
 import { createEconomy, renderEconomy, formatNumber } from './economy.js';
 import { createSettingsController, renderPult } from './settings-ui.js';
-import { createChat, renderChat, CHANNELS, CHANNEL_META } from './chat-ui.js';
+import { createChat, renderChat, CHANNELS, CHANNEL_META, copyText } from './chat-ui.js';
 import { createModals, renderFilesView } from './modals.js';
 import { createOnboarding, renderOnboarding, renderKeysView, renderProjectsView } from './onboarding.js';
 
-export const APP_VERSION = '5.1.0';
+export const APP_VERSION = '6.0.0';
 
 const ACTIVE_KEY = 'df.active';
 
@@ -44,9 +46,11 @@ export const app = {
   modals: null,
   onboarding: null,
   host: null,
+  chatRoom: 'theorist',
   tariff: 'expert',
   session: { tokens: 0, rub: 0 },
-  direct: false
+  direct: false,
+  doctorTimer: null
 };
 
 const $ = (id) => document.getElementById(id);
@@ -109,7 +113,7 @@ function ensureHost() {
   return host;
 }
 
-/* ---------- МАСТЕР СТАРТА: ПОЛНОЭКРАННЫЙ ОВЕРЛЕЙ ---------- */
+/* ---------- МАСТЕР СТАРТА ---------- */
 
 function ensureCuratorOverlay() {
   let overlay = document.getElementById('dfCuratorOverlay');
@@ -156,9 +160,9 @@ function renderCurator() {
     onDone: async (result) => {
       try {
         const done = result || {};
-        if (done.gatewayId) {
-          app.gatewayId = done.gatewayId;
-          writeActive({ gatewayId: done.gatewayId });
+        if (done.gatewayId || done.keyId) {
+          app.gatewayId = done.gatewayId || done.keyId;
+          writeActive({ gatewayId: app.gatewayId });
         }
         if (done.projectId) {
           app.projectId = done.projectId;
@@ -232,8 +236,15 @@ export function showView(view) {
   const title = $('dfViewTitle');
   if (title) title.textContent = VIEW_TITLES[name] || '';
 
+  if (name === 'doctor' && app.chat) {
+    app.chat.setRoom('doctor');
+  } else if (name === 'chat' && app.chat && app.chat.state.room === 'doctor') {
+    app.chat.setRoom(app.chatRoom || 'theorist');
+  }
+
   renderCurrentView();
   if (chatMode) updateForecast();
+  updateHeaderTotal();
   return name;
 }
 
@@ -255,7 +266,9 @@ function projectModel() {
 
 function modelForChannel(channel) {
   if (!app.economy || typeof app.economy.resolveModel !== 'function') return projectModel();
-  const moduleId = channel === 'technician' ? 'technician' : (channel === 'direct' ? 'direct' : 'theorist');
+  const moduleId = channel === 'technician'
+    ? 'technician'
+    : (channel === 'direct' ? 'direct' : (channel === 'doctor' ? 'doctor' : 'theorist'));
   const resolved = app.economy.resolveModel(moduleId, app.tariff);
   return resolved && resolved.model ? resolved.model : projectModel();
 }
@@ -302,7 +315,7 @@ function rebuildModules() {
     gh: app.gh,
     ai: buildAi(),
     project: Object.assign({}, app.project, { model: modelForChannel('doctor') }),
-    onEvent: () => {}
+    onEvent: onDoctorEvent
   });
   app.modals = createModals({
     gh: app.gh,
@@ -313,16 +326,45 @@ function rebuildModules() {
   });
   ensureOnboarding();
   if (app.chat && typeof app.chat.setTariff === 'function') app.chat.setTariff(app.tariff);
+  if (app.chat && CHANNELS.includes(app.chatRoom)) app.chat.setRoom(app.chatRoom);
 }
 
 function onModuleEvent(type, payload) {
   if (type === 'chat:failed') notify('Запрос не прошёл — подробности в красном баннере', 'error');
   if (type === 'chat:answer' && payload && payload.note) notify('Готово: ' + payload.note, 'ok');
+  if (type === 'chat:new' || type === 'chat:branch' || type === 'chat:answer') updateHeaderTotal();
+}
+
+async function onDoctorEvent(type, payload) {
+  try {
+    if (type === 'doctor:diagnosed' && app.chat) {
+      const state = app.doctor ? app.doctor.getState() : null;
+      const summary = state && state.diagnosis ? (state.diagnosis.summary || state.diagnosis.text || '') : '';
+      if (summary) {
+        await app.chat.appendExternal('doctor', 'assistant', 'Диагноз Доктора:\n' + String(summary).slice(0, 4000), {
+          model: 'doctor',
+          diagnosis: true
+        });
+      }
+    } else if (type === 'doctor:healed' && app.chat) {
+      await app.chat.appendExternal('doctor', 'assistant', 'Лечение применено и запушено в GitHub.', { model: 'doctor' });
+    } else if (type === 'doctor:failed' && payload && payload.note) {
+      notify('Доктор: ' + payload.note, 'error');
+    }
+  } catch (error) {
+    report('doctor', error, type);
+  }
 }
 
 export async function reloadContext() {
   app.gateway = app.gatewayId ? await getGateway(app.gatewayId) : null;
   app.project = app.projectId ? await getProject(app.projectId) : null;
+
+  if (app.project && !app.project.keyId && app.gatewayId) {
+    const patched = await saveProject({ id: app.project.id, keyId: app.gatewayId, gatewayId: app.gatewayId }).catch(() => null);
+    if (patched) app.project = patched;
+  }
+
   app.gh = buildGithub();
   rebuildModules();
 
@@ -335,10 +377,8 @@ export async function reloadContext() {
   if (app.chat && typeof app.chat.load === 'function') {
     await app.chat.load().catch((error) => report('chat', error, 'load'));
   }
-  if (window.DFUI && typeof window.DFUI.setSubtitle === 'function') {
-    window.DFUI.setSubtitle(app.project ? app.project.name : 'проект не выбран');
-  }
   updateForecast();
+  updateHeaderTotal();
   return { gateway: app.gateway, project: app.project };
 }
 
@@ -346,7 +386,7 @@ export async function setActiveGateway(id) {
   app.gatewayId = id || null;
   writeActive({ gatewayId: app.gatewayId });
   const projects = await listProjects().catch(() => []);
-  const linked = projects.find((project) => project.gatewayId === id);
+  const linked = projects.find((project) => (project.keyId === id) || (project.gatewayId === id));
   if (linked) {
     app.projectId = linked.id;
     writeActive({ projectId: app.projectId });
@@ -360,11 +400,30 @@ export async function setActiveProject(id) {
   app.projectId = id || null;
   writeActive({ projectId: app.projectId });
   await reloadContext();
+  if (app.project && app.project.keyId && app.project.keyId !== app.gatewayId) {
+    app.gatewayId = app.project.keyId;
+    writeActive({ gatewayId: app.gatewayId });
+    await reloadContext();
+  }
   showView('chat');
   return app.projectId;
 }
 
-/* ---------- ЧАТ ---------- */
+/* ---------- СТАТУС И ЧАТ ---------- */
+
+function updateHeaderTotal() {
+  const label = app.project ? app.project.name : 'проект не выбран';
+  let total = '';
+  if (app.chat && typeof app.chat.getStats === 'function') {
+    const stats = app.chat.getStats(app.view === 'doctor' ? 'doctor' : app.chatRoom);
+    total = ' · Всего: ' + stats.project.rubText;
+  } else if (app.economy && typeof app.economy.projectTotal === 'function') {
+    total = ' · Всего: ' + app.economy.projectTotal().rubText;
+  }
+  if (window.DFUI && typeof window.DFUI.setSubtitle === 'function') {
+    window.DFUI.setSubtitle(label + total);
+  }
+}
 
 function welcomeCardHtml() {
   return '<div class="welcome-wrap">'
@@ -377,24 +436,20 @@ function welcomeCardHtml() {
     + '</section></div>';
 }
 
-function renderChatPane() {
-  const feed = $('chatFeed');
-  if (!feed) return;
-
-  if (!app.chat) {
-    feed.innerHTML = '<div class="feed-note">Чат ещё не готов: проверь шлюз в «Ключи» и открой Мастер старта.</div>';
-    return;
+function pasteToComposer(text) {
+  const input = $('promptInput');
+  if (!input) {
+    notify('Поле ввода не найдено');
+    return false;
   }
-
-  const channel = CHANNELS.includes(app.chat.state.room) ? app.chat.state.room : 'theorist';
-  const messages = (app.chat.state.messages && app.chat.state.messages[channel]) || [];
-
-  if (!messages.length) {
-    feed.innerHTML = welcomeCardHtml();
-    return;
-  }
-
-  renderChat(feed, app.chat, { ui: window.DFUI || null, onNotice: notify });
+  input.value = String(text || '');
+  input.dispatchEvent(new Event('input'));
+  try {
+    input.focus();
+    const end = input.value.length;
+    if (typeof input.setSelectionRange === 'function') input.setSelectionRange(end, end);
+  } catch (_) { /* фокус не критичен */ }
+  return true;
 }
 
 function bindWelcome() {
@@ -427,6 +482,67 @@ function updateForecast(tokensIn = 900, tokensOut = 700) {
   }
 }
 
+function renderChatPane() {
+  const feed = $('chatFeed');
+  if (!feed) return;
+
+  if (!app.chat) {
+    feed.innerHTML = '<div class="feed-note">Чат ещё не готов: проверь шлюз в «Ключи» и открой Мастер старта.</div>';
+    return;
+  }
+
+  const channel = CHANNELS.includes(app.chat.state.room) ? app.chat.state.room : 'theorist';
+  const messages = (app.chat.state.messages && app.chat.state.messages[channel]) || [];
+  const noProject = !app.projectId;
+
+  if (!messages.length && noProject) {
+    feed.innerHTML = welcomeCardHtml();
+    return;
+  }
+
+  renderChat(feed, app.chat, {
+    ui: window.DFUI || null,
+    onNotice: notify,
+    onPasteToComposer: pasteToComposer
+  });
+}
+
+/* ---------- ПРОГРЕСС ДОКТОРА ---------- */
+
+function doctorProgressHtml() {
+  const busy = app.doctor && app.doctor.state && app.doctor.state.busy;
+  if (!busy) return '';
+  const phase = (app.doctor.state && app.doctor.state.phase) || 'работа';
+  return '<div data-df-doctor-progress style="display:flex;align-items:center;gap:8px;padding:10px 12px;'
+    + 'background:rgba(91,140,255,.12);border:1px solid rgba(91,140,255,.4);border-radius:12px;font-size:12.5px;color:#CFE3FF">'
+    + '<span style="display:inline-block;width:14px;height:14px;border:2px solid rgba(207,227,255,.25);'
+    + 'border-top-color:#6E9BFF;border-radius:50%;animation:dfSpin .8s linear infinite"></span>'
+    + '<span>⏳ Доктор: ' + escapeText(phase) + '…</span>'
+    + '<span data-df-doctor-sec style="margin-left:auto;font:11px/1 ui-monospace,monospace;color:#9BA8BC">0с</span>'
+    + '</div>';
+}
+
+function startDoctorTimer(startedAt) {
+  stopDoctorTimer();
+  app.doctorTimer = setInterval(() => {
+    const node = document.querySelector('[data-df-doctor-sec]');
+    if (!node) {
+      stopDoctorTimer();
+      return;
+    }
+    node.textContent = Math.max(0, Math.floor((Date.now() - startedAt) / 1000)) + 'с';
+  }, 500);
+}
+
+function stopDoctorTimer() {
+  if (app.doctorTimer) {
+    clearInterval(app.doctorTimer);
+    app.doctorTimer = null;
+  }
+}
+
+/* ---------- ВКЛАДКИ: РЕНДЕР ---------- */
+
 function renderCurrentView() {
   if (app.view === 'chat') {
     renderChatPane();
@@ -438,6 +554,7 @@ function renderCurrentView() {
   const body = $('dfViewBody');
   if (!body || !host) return;
   body.innerHTML = '';
+  stopDoctorTimer();
 
   const box = () => {
     const element = document.createElement('div');
@@ -448,12 +565,30 @@ function renderCurrentView() {
 
   try {
     if (app.view === 'doctor') {
-      const target = box();
-      if (!app.doctor) {
-        target.innerHTML = '<div class="feed-note">Доктор ждёт GitHub-доступ: добавь токен в «Ключи».</div>';
-        return;
+      const progressBox = box();
+      if (app.doctor && app.doctor.state && app.doctor.state.busy) {
+        progressBox.innerHTML = doctorProgressHtml();
+        startDoctorTimer(Date.now());
       }
-      renderDoctor(target, app.doctor, { onNotice: notify });
+
+      const chatBox = box();
+      if (!app.chat) {
+        chatBox.innerHTML = '<div class="feed-note">Чат Доктора недоступен: нужен проект и шлюз.</div>';
+      } else {
+        app.chat.setRoom('doctor');
+        renderChat(chatBox, app.chat, {
+          ui: window.DFUI || null,
+          onNotice: notify,
+          onPasteToComposer: pasteToComposer
+        });
+      }
+
+      const doctorBox = box();
+      if (!app.doctor) {
+        doctorBox.innerHTML = '<div class="feed-note">Доктор ждёт GitHub-доступ: добавь токен в «Ключи».</div>';
+      } else {
+        renderDoctor(doctorBox, app.doctor, { onNotice: notify });
+      }
     } else if (app.view === 'files') {
       const target = box();
       if (!app.modals) {
@@ -468,6 +603,7 @@ function renderCurrentView() {
         onActiveGateway: setActiveGateway,
         getActiveGatewayId: () => app.gatewayId,
         economy: app.economy,
+        activeMode: app.chatRoom,
         onOpenCurator: () => openCurator(),
         onChanged: async () => {
           await reloadContext();
@@ -485,7 +621,7 @@ function renderCurrentView() {
     } else if (app.view === 'pult') {
       const economyBox = box();
       const pultBox = box();
-      if (app.economy) renderEconomy(economyBox, app.economy, { onNotice: notify, showTemplates: true });
+      if (app.economy) renderEconomy(economyBox, app.economy, { onNotice: notify, showTemplates: true, activeMode: app.chatRoom });
       else economyBox.innerHTML = '<div class="feed-note">Экономика появится после создания шлюза.</div>';
       if (app.settings) renderPult(pultBox, app.settings, { onNotice: notify });
       else pultBox.innerHTML = '<div class="feed-note">Пульт ИИ недоступен без шлюза.</div>';
@@ -493,7 +629,74 @@ function renderCurrentView() {
   } catch (error) {
     report('view', error, app.view);
   }
+
+  if (app.view === 'doctor' && app.doctor && app.doctor.state && app.doctor.state.busy) {
+    setTimeout(() => {
+      if (app.view === 'doctor') renderCurrentView();
+    }, 1200);
+  }
 }
+
+/* ---------- НОВЫЙ ЧАТ ---------- */
+
+export function openNewChatDialog(channel = null) {
+  if (!app.chat) {
+    notify('Чат не инициализирован — открой Мастер старта');
+    return false;
+  }
+  const target = CHANNELS.includes(channel)
+    ? channel
+    : (CHANNELS.includes(app.chat.state.room) ? app.chat.state.room : 'theorist');
+  const label = CHANNEL_META[target].label;
+
+  const body = '<p class="modal-text">Новая независимая ветка в режиме «' + escapeText(label) + '».</p>'
+    + '<div style="display:flex;flex-direction:column;gap:10px">'
+    + '<div class="panel" style="padding:10px;background:#161C26;border:1px solid #222C3A;border-radius:10px">'
+    + '<b style="font-size:13px">1. С чистого листа (только по .md памяти)</b>'
+    + '<p class="panel__hint" style="margin:0">Пустая ветка без старой переписки: помощник опирается только на ARCHITECTURE.md, DEVLOG.md и .ai-rules.md.</p>'
+    + '<button class="send-btn" type="button" data-newchat-mode="clean" style="margin-top:8px">Создать пустую ветку</button>'
+    + '</div>'
+    + '<div class="panel" style="padding:10px;background:#161C26;border:1px solid #222C3A;border-radius:10px">'
+    + '<b style="font-size:13px">2. С переносом выжимки итогов</b>'
+    + '<p class="panel__hint" style="margin:0">Один микро-запрос сожмёт прошлый диалог в 4–5 строк принятых решений и положит их стартовой заметкой нового чата.</p>'
+    + '<div style="display:flex;gap:6px;flex-wrap:wrap;margin-top:8px">'
+    + '<button class="ghost-btn" type="button" data-newchat-mode="summary">С выжимкой</button>'
+    + '<button class="ghost-btn" type="button" data-newchat-mode="summary-devlog">С выжимкой + DEVLOG.md</button>'
+    + '</div></div></div>';
+
+  window.DFUI.openModal('+ Новый чат · ' + label, body, [{ label: 'Отмена', close: true }]);
+
+  const modal = $('modalBody');
+  if (!modal) return true;
+
+  const handler = async (event) => {
+    const btn = event.target && event.target.closest ? event.target.closest('[data-newchat-mode]') : null;
+    if (!btn) return;
+    const mode = btn.getAttribute('data-newchat-mode');
+    btn.disabled = true;
+    try {
+      const result = await app.chat.newChat(target, {
+        mode: mode === 'clean' ? 'clean' : 'summary',
+        writeDevlog: mode === 'summary-devlog'
+      });
+      window.DFUI.closeModal();
+      modal.removeEventListener('click', handler);
+      notify(result.mode === 'summary' ? 'Новый чат с выжимкой создан' : 'Новый чистый чат создан', 'ok');
+      app.chatRoom = target;
+      renderCurrentView();
+      updateHeaderTotal();
+    } catch (error) {
+      notify(String((error && error.message) || error), 'error');
+    } finally {
+      if (btn.isConnected) btn.disabled = false;
+    }
+  };
+
+  modal.addEventListener('click', handler);
+  return true;
+}
+
+/* ---------- ОБРАБОТЧИКИ ---------- */
 
 async function handleSend(text) {
   const prompt = String(text == null ? '' : text);
@@ -518,8 +721,8 @@ async function handleSend(text) {
     return;
   }
 
-  const channel = CHANNELS.includes(app.chat.state.room) ? app.chat.state.room : 'theorist';
-  if (channel === 'technician' && !app.gh) {
+  const channel = CHANNELS.includes(app.chat.state.room) ? app.chat.state.room : app.chatRoom;
+  if ((channel === 'technician' || channel === 'doctor') && !app.gh) {
     notify('GitHub не подключён — добавь токен в «Ключи», иначе коммита не будет');
   }
 
@@ -542,6 +745,7 @@ async function handleSend(text) {
     if (window.DFUI && window.DFUI.setBusy) window.DFUI.setBusy(false);
     renderCurrentView();
     updateForecast();
+    updateHeaderTotal();
   }
 }
 
@@ -549,10 +753,12 @@ function handleRoom(room) {
   if (!app.chat) return;
   if (app.view !== 'chat') showView('chat');
   const channel = CHANNELS.includes(room) ? room : 'theorist';
+  app.chatRoom = channel;
   app.direct = channel === 'direct';
   app.chat.setRoom(channel);
   updateForecast();
   renderCurrentView();
+  updateHeaderTotal();
 }
 
 function handleDirect(on) {
@@ -561,25 +767,33 @@ function handleDirect(on) {
     return;
   }
   app.direct = Boolean(on);
-  app.chat.setRoom(app.direct ? 'direct' : 'theorist');
+  const channel = app.direct ? 'direct' : (app.chatRoom === 'direct' ? 'theorist' : app.chatRoom || 'theorist');
+  app.chatRoom = channel;
+  app.chat.setRoom(channel);
   if (app.direct) notify(CHANNEL_META.direct.hint);
   renderCurrentView();
   updateForecast();
+  updateHeaderTotal();
 }
 
 function handleTariff(tariffId) {
   app.tariff = String(tariffId || 'expert');
   if (app.chat && typeof app.chat.setTariff === 'function') app.chat.setTariff(app.tariff);
   updateForecast();
-  if (app.view === 'chat' && app.economy) {
+  if (app.economy) {
     const resolved = app.economy.resolveModel('technician', app.tariff);
     notify('Техник будет писать на ' + resolved.model);
   }
+  updateHeaderTotal();
 }
 
 async function openAttachDialog() {
   if (!app.chat) {
     notify('Сначала открой чат');
+    return;
+  }
+  if (!app.gh) {
+    notify('Прикрепление файлов требует GitHub-токена в «Ключи»');
     return;
   }
   const body = '<label class="field"><span class="field__label">Пути файлов в репозитории</span>'
@@ -671,7 +885,8 @@ export function bindUi() {
     ['df:tariff', (event) => handleTariff(event.detail && event.detail.tariff)],
     ['df:action', (event) => handleAction(event.detail && event.detail.action)],
     ['df:files', () => openAttachDialog()],
-    ['df:drawer', (event) => handleDrawer(event.detail && event.detail.target)]
+    ['df:drawer', (event) => handleDrawer(event.detail && event.detail.target)],
+    ['df:new-chat', (event) => openNewChatDialog(event.detail && event.detail.channel)]
   ];
 
   for (const group of handlers) {
@@ -732,14 +947,14 @@ export async function hydrate() {
   try { gateways = await listGateways(); } catch (error) { report('db', error, 'listGateways'); }
   try { projects = await listProjects(); } catch (error) { report('db', error, 'listProjects'); }
 
-  const gateway = gateways.find((item) => item.id === active.gatewayId) || gateways[0] || null;
-  const project = projects.find((item) => item.id === active.projectId)
-    || projects.find((item) => gateway && item.gatewayId === gateway.id)
-    || projects[0]
+  const wantedProject = projects.find((item) => item.id === active.projectId) || projects[0] || null;
+  const gateway = gateways.find((item) => item.id === (wantedProject && wantedProject.keyId))
+    || gateways.find((item) => item.id === active.gatewayId)
+    || gateways[0]
     || null;
 
   app.gatewayId = gateway ? gateway.id : null;
-  app.projectId = project ? project.id : null;
+  app.projectId = wantedProject ? wantedProject.id : null;
   writeActive({ gatewayId: app.gatewayId, projectId: app.projectId });
 
   await reloadContext().catch((error) => report('context', error, 'reload'));
@@ -747,7 +962,7 @@ export async function hydrate() {
   if (!gateway) {
     showView('keys');
     notify('Начни с «Ключей»: выбери площадку и вставь ключ');
-  } else if (!project) {
+  } else if (!app.projectId) {
     showView('chat');
     notify('Мастер старта подскажет шаги: GitHub, память, идея');
   } else {
@@ -773,6 +988,8 @@ export function boot() {
   hydrate().catch((error) => report('boot', error, 'hydrate'));
   return app;
 }
+
+export { copyText };
 
 if (document.readyState === 'loading') {
   document.addEventListener('DOMContentLoaded', () => boot(), { once: true });
