@@ -1,22 +1,24 @@
 /**
  * DualForge AI — chat-ui.js
- * Изолированные комнаты: Теоретик / Техник / Прямой режим.
- * Свой API-маршрут у каждого канала, отдельная история, сжатие, вложения, предпросмотр и откат.
+ * 4 независимых направления (Теоретик, Техник, Прямой режим, Доктор), у каждого свои ветки чатов.
+ * «+ Новый чат»: чистый лист по .md памяти или с переносом выжимки. Раздельный учёт токенов и ₽.
+ * Живой индикатор этапов с таймером, надёжное копирование для Android WebView, передача ТЗ в поле ввода.
  */
 
 import {
   now, uid, getGateway, saveGateway, getProject, listSessions, createSession,
-  getSession, appendMessage, patchSession, pushSnapshot, getSnapshot
+  getSession, appendMessage, patchSession, deleteSession, pushSnapshot, getSnapshot
 } from './db.js';
 import { createAi, slimHistory, stripCodeForHistory, pickContextFiles, TZ_MARKER } from './ai.js';
 import { parseResponse, evaluateFiles, extractRequirements, formatGuardReport, normalizePath } from './parser.js';
 
-export const CHANNELS = Object.freeze(['theorist', 'technician', 'direct']);
+export const CHANNELS = Object.freeze(['theorist', 'technician', 'direct', 'doctor']);
 
 export const CHANNEL_META = Object.freeze({
   theorist: { id: 'theorist', label: 'Теоретик', sub: 'идеи · ТЗ', role: 'theorist', title: 'Идеи и ТЗ', hint: 'Опиши идею — Теоретик соберёт ТЗ и передаст его Технику.' },
   technician: { id: 'technician', label: 'Техник', sub: 'код · коммиты', role: 'technician', title: 'Код и архитектура', hint: 'Задача, файлы, готовый код и коммит в GitHub.' },
-  direct: { id: 'direct', label: 'Прямой режим', sub: '1-в-1', role: 'technician', title: 'Прямой режим', hint: 'Работа без помощников: запрос уходит выбранной модели напрямую.' }
+  direct: { id: 'direct', label: 'Прямой режим', sub: '1-в-1', role: 'technician', title: 'Прямой режим', hint: 'Запрос уходит выбранной модели без помощников и маршрутизатора.' },
+  doctor: { id: 'doctor', label: 'Доктор', sub: 'лечение ошибок', role: 'technician', title: 'Доктор ошибок', hint: 'Диагностика и лечение: улики из GitHub и правки одним коммитом.' }
 });
 
 export const CHAT_DEFAULTS = Object.freeze({
@@ -24,6 +26,16 @@ export const CHAT_DEFAULTS = Object.freeze({
   historyChars: 5000,
   guard: { targetMin: 150, targetMax: 450, warnMax: 650, minKeepRatio: 0.55, minLinesForReduction: 80 }
 });
+
+export const PROGRESS_STAGES = Object.freeze(['Читаю карту проекта', 'Запрашиваю модель', 'Разбираю ответ']);
+
+const approxTokens = (text) => Math.ceil(String(text || '').length / 3.3);
+
+const escapeHtml = (value) => String(value == null ? '' : value)
+  .replace(/[&<>"]/g, (ch) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[ch]));
+
+const numFmt = (value, digits = 0) => (Number(value) || 0)
+  .toLocaleString('ru-RU', { minimumFractionDigits: digits, maximumFractionDigits: digits });
 
 export function blankChannelRoute(channel) {
   return { channel, useProject: true, provider: '', baseUrl: '', apiKey: '', model: '' };
@@ -80,10 +92,6 @@ export function channelOfSession(session) {
   return CHANNELS.includes(channel) ? channel : 'theorist';
 }
 
-const approxTokens = (text) => Math.ceil(String(text || '').length / 3.3);
-const escapeHtml = (value) => String(value == null ? '' : value)
-  .replace(/[&<>"]/g, (ch) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[ch]));
-
 export function formatMessageHtml(text) {
   const src = String(text || '');
   const parts = [];
@@ -107,6 +115,39 @@ export function formatMessageHtml(text) {
   return parts.join('');
 }
 
+export async function copyText(text) {
+  const value = String(text == null ? '' : text);
+  if (!value) return false;
+  try {
+    if (typeof navigator !== 'undefined' && navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+      await navigator.clipboard.writeText(value);
+      return true;
+    }
+  } catch (_) { /* Android WebView часто отказывает без user gesture */ }
+  try {
+    if (typeof document === 'undefined') return false;
+    const area = document.createElement('textarea');
+    area.value = value;
+    area.setAttribute('readonly', 'readonly');
+    area.style.cssText = 'position:fixed;top:0;left:0;width:1px;height:1px;opacity:0;padding:0;border:0;z-index:-1';
+    document.body.appendChild(area);
+    area.focus();
+    area.select();
+    if (typeof area.setSelectionRange === 'function') area.setSelectionRange(0, value.length);
+    const ok = typeof document.execCommand === 'function' ? document.execCommand('copy') : false;
+    if (area.parentNode) area.parentNode.removeChild(area);
+    return Boolean(ok);
+  } catch (_) {
+    return false;
+  }
+}
+
+function extractCommitLine(text) {
+  const lines = String(text || '').split('\n').map((line) => line.trim()).filter(Boolean);
+  const first = lines.find((line) => !/^(===|```|~~~|\/\/|#)/.test(line));
+  return first ? first.slice(0, 72) : '';
+}
+
 export function createChat(deps = {}) {
   const {
     gh = null, gatewayId = null, projectId = null,
@@ -114,28 +155,87 @@ export function createChat(deps = {}) {
   } = deps;
 
   const state = {
-    room: 'theorist', tariff: 'expert',
-    gateway: null, project: null,
+    room: 'theorist',
+    tariff: 'expert',
+    gateway: null,
+    project: null,
     routes: normalizeChannelRoutes(null),
-    sessions: { theorist: null, technician: null, direct: null },
-    messages: { theorist: [], technician: [], direct: [] },
-    attachments: [], busy: false, client: null,
-    guard: null, preview: [], parsed: null, lastCommit: null, lastError: null
+    branches: { theorist: [], technician: [], direct: [], doctor: [] },
+    sessions: { theorist: null, technician: null, direct: null, doctor: null },
+    messages: { theorist: [], technician: [], direct: [], doctor: [] },
+    attachments: [],
+    busy: false,
+    client: null,
+    guard: null,
+    preview: [],
+    parsed: null,
+    lastCommit: null,
+    lastError: null,
+    progress: { active: false, stage: '', startedAt: 0 },
+    lastCost: 0
   };
+
+  const currentSession = () => state.sessions[state.room] || null;
+
+  function chatStats(channel = state.room) {
+    const session = state.sessions[channel];
+    const tokens = session && session.tokens ? (Number(session.tokens.in) || 0) + (Number(session.tokens.out) || 0) : 0;
+    return {
+      chatTokens: tokens,
+      chatRub: session ? Number(session.cost) || 0 : 0,
+      requests: session ? Number(session.requests) || 0 : 0
+    };
+  }
+
+  function modeStats(channel = state.room) {
+    if (!economy || typeof economy.modeSummary !== 'function') {
+      return { tokens: 0, rub: 0, rubText: '0,00 ₽', requests: 0, chats: 0 };
+    }
+    return economy.modeSummary(channel);
+  }
+
+  function projectTotal() {
+    if (economy && typeof economy.projectTotal === 'function') return economy.projectTotal();
+    return { rub: 0, rubText: '0,00 ₽' };
+  }
+
+  function getStats(channel = state.room) {
+    return {
+      channel,
+      chat: chatStats(channel),
+      mode: modeStats(channel),
+      project: projectTotal(),
+      queue: state.messages[channel] ? state.messages[channel].length : 0
+    };
+  }
 
   function getState() {
     return {
-      room: state.room, tariff: state.tariff, busy: state.busy,
+      room: state.room,
+      tariff: state.tariff,
+      busy: state.busy,
       rooms: CHANNELS.map((channel) => ({
         channel,
         label: CHANNEL_META[channel].label,
-        count: state.messages[channel].length,
-        sessionId: state.sessions[channel] ? state.sessions[channel].id : null
+        count: state.messages[channel] ? state.messages[channel].length : 0,
+        sessionId: state.sessions[channel] ? state.sessions[channel].id : null,
+        branches: state.branches[channel] ? state.branches[channel].length : 0
       })),
+      branches: (state.branches[state.room] || []).map((branch) => ({
+        id: branch.id,
+        title: branch.title || CHANNEL_META[state.room].title,
+        mode: branch.mode || 'main',
+        updatedAt: branch.updatedAt || 0
+      })),
+      activeBranchId: currentSession() ? currentSession().id : null,
       routes: state.routes,
       attachments: state.attachments.map((file) => ({ path: file.path, size: file.size })),
       preview: state.preview.map((file) => file.path),
-      guard: state.guard, lastCommit: state.lastCommit, lastError: state.lastError
+      guard: state.guard,
+      lastCommit: state.lastCommit,
+      lastError: state.lastError,
+      progress: { ...state.progress },
+      stats: getStats()
     };
   }
 
@@ -146,33 +246,30 @@ export function createChat(deps = {}) {
     return null;
   }
 
+  function setProgress(active, stage = '') {
+    state.progress = active
+      ? { active: true, stage, startedAt: state.progress.active && state.progress.startedAt ? state.progress.startedAt : Date.now() }
+      : { active: false, stage: '', startedAt: 0 };
+    emit('chat:progress');
+  }
+
   async function load() {
     state.gateway = gatewayId ? await getGateway(gatewayId) : null;
     state.project = projectId ? await getProject(projectId) : null;
     state.routes = normalizeChannelRoutes(state.gateway && state.gateway.routes);
-    const rows = state.projectId ? await listSessions(projectId) : [];
+
+    const rows = projectId ? await listSessions(projectId) : [];
     for (const channel of CHANNELS) {
-      const found = (rows || []).find((session) => channelOfSession(session) === channel && (session.channel === channel || !session.channel))
-        || (rows || []).find((session) => channelOfSession(session) === channel);
-      state.sessions[channel] = found || null;
-      state.messages[channel] = found && Array.isArray(found.messages) ? found.messages.slice() : [];
+      const list = (rows || [])
+        .filter((session) => channelOfSession(session) === channel)
+        .sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0));
+      state.branches[channel] = list;
+      const active = list[0] || null;
+      state.sessions[channel] = active;
+      state.messages[channel] = active && Array.isArray(active.messages) ? active.messages.slice() : [];
     }
     emit('chat:loaded');
     return getState();
-  }
-
-  async function ensureSession(channel, create = true) {
-    if (!CHANNELS.includes(channel)) throw new Error('chat: неизвестный канал ' + channel);
-    if (state.sessions[channel]) return state.sessions[channel];
-    if (!create) return null;
-    if (!projectId) throw new Error('chat: сначала выбери проект');
-    const meta = CHANNEL_META[channel];
-    const created = await createSession({ projectId, role: meta.role, title: meta.title });
-    const patched = await patchSession(created.id, { channel, route: blankChannelRoute(channel) });
-    const session = patched || created;
-    state.sessions[channel] = session;
-    state.messages[channel] = [];
-    return session;
   }
 
   function setRoom(channel) {
@@ -201,6 +298,151 @@ export function createChat(deps = {}) {
     return next[channel];
   }
 
+  async function ensureSession(channel, create = true) {
+    if (!CHANNELS.includes(channel)) throw new Error('chat: неизвестный канал ' + channel);
+    if (state.sessions[channel]) return state.sessions[channel];
+    if (!create) return null;
+    if (!projectId) throw new Error('chat: сначала выбери проект');
+    const meta = CHANNEL_META[channel];
+    const created = await createSession({ projectId, role: meta.role, title: meta.title });
+    const patched = await patchSession(created.id, { channel, mode: 'main' });
+    const session = patched || created;
+    state.sessions[channel] = session;
+    state.messages[channel] = Array.isArray(session.messages) ? session.messages.slice() : [];
+    state.branches[channel] = [session, ...(state.branches[channel] || [])];
+    return session;
+  }
+
+  function listBranches(channel = state.room) {
+    return (state.branches[channel] || []).map((branch) => ({
+      id: branch.id,
+      title: branch.title || CHANNEL_META[channel].title,
+      mode: branch.mode || 'main',
+      updatedAt: branch.updatedAt || 0,
+      messages: Array.isArray(branch.messages) ? branch.messages.length : 0
+    }));
+  }
+
+  async function switchBranch(channel, sessionId) {
+    const ch = CHANNELS.includes(channel) ? channel : state.room;
+    const list = state.branches[ch] || [];
+    const target = list.find((branch) => branch.id === sessionId) || (sessionId ? await getSession(sessionId) : null);
+    if (!target) throw new Error('chat: ветка не найдена');
+    state.sessions[ch] = target;
+    state.messages[ch] = Array.isArray(target.messages) ? target.messages.slice() : [];
+    state.room = ch;
+    state.guard = null;
+    state.preview = [];
+    emit('chat:branch', { note: target.id });
+    return target;
+  }
+
+  async function summarizeBranch(channel, session) {
+    const messages = session && Array.isArray(session.messages)
+      ? session.messages
+      : (state.messages[channel] || []);
+    if (!messages.length) return '';
+
+    const route = resolveChannelRoute(state.gateway, channel);
+    const overrides = overridesFor(route.model);
+    try {
+      const client = createAi({
+        provider: route.provider,
+        baseUrl: route.baseUrl,
+        apiKey: route.apiKey,
+        model: route.model,
+        tariff: state.tariff,
+        pult: overrides ? overrides.pult : undefined
+      });
+      const result = await client.summarize(messages.slice(-10), { maxTokens: 600 });
+      if (result && result.text) {
+        if (economy && typeof economy.record === 'function') {
+          await economy.record(result.costRub, channel, {
+            prompt_tokens: result.usage && result.usage.prompt_tokens,
+            completion_tokens: result.usage && result.usage.completion_tokens
+          }).catch(() => null);
+        }
+        return 'Выжимка прошлого чата:\n' + result.text.trim();
+      }
+    } catch (error) {
+      state.lastError = String((error && error.message) || error);
+    }
+
+    const lines = [];
+    for (const message of messages.slice(-8)) {
+      const stripped = stripCodeForHistory(String(message.content || ''), { minLines: 10, keepLines: 3 });
+      const line = stripped.split('\n').map((item) => item.trim()).filter(Boolean)[0];
+      if (line) lines.push((message.role === 'user' ? '• Запрос: ' : '• Решение: ') + line.slice(0, 200));
+    }
+    return lines.length ? 'Выжимка прошлого чата:\n' + lines.slice(-5).join('\n') : '';
+  }
+
+  async function newChat(channel = state.room, options = {}) {
+    const ch = CHANNELS.includes(channel) ? channel : 'theorist';
+    const mode = options.mode === 'summary' ? 'summary' : 'clean';
+    if (!projectId) throw new Error('chat: сначала выбери проект');
+
+    const previous = state.sessions[ch];
+    let carry = '';
+    if (mode === 'summary') {
+      setProgress(true, 'Сжимаю прошлый чат');
+      try {
+        carry = await summarizeBranch(ch, previous);
+      } finally {
+        setProgress(false);
+      }
+    }
+
+    const meta = CHANNEL_META[ch];
+    const created = await createSession({
+      projectId,
+      role: meta.role,
+      title: meta.title + (mode === 'summary' ? ' · выжимка' : ' · чистый лист')
+    });
+    const patched = await patchSession(created.id, {
+      channel: ch,
+      mode,
+      cost: 0,
+      tokens: { in: 0, out: 0 },
+      requests: 0
+    });
+    const session = patched || created;
+    const starter = [];
+
+    if (carry) {
+      const note = {
+        id: uid('msg'),
+        role: 'assistant',
+        content: carry,
+        at: now(),
+        meta: { channel: ch, starter: true, mode }
+      };
+      await appendMessage(session.id, { role: 'assistant', content: carry, meta: note.meta });
+      starter.push(note);
+    }
+
+    session.messages = starter;
+    state.sessions[ch] = session;
+    state.messages[ch] = starter.slice();
+    state.branches[ch] = [session, ...(state.branches[ch] || []).filter((branch) => branch.id !== session.id)];
+    state.room = ch;
+    state.guard = null;
+    state.preview = [];
+
+    if (economy && typeof economy.noteChat === 'function') await economy.noteChat(ch).catch(() => null);
+
+    if (carry && options.writeDevlog && gh) {
+      try {
+        const current = await gh.getFile('DEVLOG.md');
+        const body = (current ? current.content : '# DEVLOG.md\n') + '\n\n## Выжимка ' + new Date().toLocaleString('ru-RU') + '\n\n' + carry + '\n';
+        await gh.commitEntries([{ path: 'DEVLOG.md', content: body }], 'DualForge: выжимка чата в DEVLOG');
+      } catch (_) { /* журнал не критичен */ }
+    }
+
+    emit('chat:new', { note: ch + ':' + mode });
+    return { session, mode, carry };
+  }
+
   async function attach(paths = []) {
     if (!gh) throw new Error('chat: GitHub не подключён');
     const list = (Array.isArray(paths) ? paths : [paths]).map(normalizePath).filter(Boolean);
@@ -224,6 +466,16 @@ export function createChat(deps = {}) {
     state.attachments = [];
     emit('chat:attachments');
     return [];
+  }
+
+  async function appendExternal(channel, role, content, meta = {}) {
+    const ch = CHANNELS.includes(channel) ? channel : 'doctor';
+    const session = await ensureSession(ch);
+    const record = { id: uid('msg'), role: role === 'user' ? 'user' : 'assistant', content: String(content || ''), at: now(), meta: { channel: ch, ...meta } };
+    await appendMessage(session.id, { role: record.role, content: record.content, meta: record.meta });
+    state.messages[ch].push(record);
+    emit('chat:external', { note: ch });
+    return record;
   }
 
   async function send(text, options = {}) {
@@ -251,19 +503,23 @@ export function createChat(deps = {}) {
     state.lastError = null;
     state.guard = null;
     state.preview = [];
+    setProgress(true, PROGRESS_STAGES[0]);
     emit('chat:started', { channel });
 
     try {
       let memory = {};
       const wantMemory = channel === 'direct' ? Boolean(overrides && overrides.memoryInDirect) : true;
-      if (gh && wantMemory) memory = (await gh.getMemoryFiles().catch(() => ({ files: {} }))).files || {};
+      if (gh && wantMemory) {
+        memory = (await gh.getMemoryFiles().catch(() => ({ files: {} }))).files || {};
+      }
 
       let fileList = [];
       const contextFiles = {};
-      if (channel === 'technician' && gh) {
+      if ((channel === 'technician' || channel === 'doctor') && gh) {
         fileList = await gh.listAllPaths().catch(() => []);
         const picked = pickContextFiles({
-          request: prompt, paths: fileList,
+          request: prompt,
+          paths: fileList,
           manual: attachments.map((file) => file.path),
           limit: CHAT_DEFAULTS.contextFiles
         });
@@ -282,24 +538,28 @@ export function createChat(deps = {}) {
         memory = { 'ARCHITECTURE.md': memory['ARCHITECTURE.md'], '.ai-rules.md': memory['.ai-rules.md'] || '' };
       }
 
-      const eco = economy && typeof economy.getState === 'function' ? economy.getState() : null;
-      const tariff = eco ? eco.economy.tariffs[state.tariff] : null;
-      const pricing = tariff ? { in: tariff.priceIn, out: tariff.priceOut } : undefined;
       const forecast = economy && typeof economy.forecast === 'function'
         ? economy.forecast({ tariffId: state.tariff, tokensIn: approxTokens(finalPrompt) + 900, tokensOut: 700 })
         : null;
       emit('chat:forecast', { forecast });
 
       const client = createAi({
-        provider: route.provider, baseUrl: route.baseUrl, apiKey: route.apiKey,
-        model: route.model, tariff: state.tariff, pricing,
+        provider: route.provider,
+        baseUrl: route.baseUrl,
+        apiKey: route.apiKey,
+        model: route.model,
+        tariff: state.tariff,
         pult: overrides ? overrides.pult : undefined
       });
       state.client = client;
 
-      const history = slimHistory(state.messages[channel].slice(0, -1), overrides ? overrides.pult.windowSize : 4,
-        { maxChars: CHAT_DEFAULTS.historyChars });
+      const history = slimHistory(
+        state.messages[channel].slice(0, -1),
+        overrides ? overrides.pult.windowSize : 4,
+        { maxChars: CHAT_DEFAULTS.historyChars }
+      );
 
+      setProgress(true, PROGRESS_STAGES[1]);
       const answer = await client.chat({
         role: channel === 'theorist' ? 'theorist' : 'technician',
         directMode: channel === 'direct',
@@ -312,6 +572,7 @@ export function createChat(deps = {}) {
         maxTokens: overrides ? overrides.pult.maxTokens : null
       });
 
+      setProgress(true, PROGRESS_STAGES[2]);
       const parsed = parseResponse(answer.text);
       let guard = null;
       if (channel === 'technician' && parsed.files.length) {
@@ -319,10 +580,18 @@ export function createChat(deps = {}) {
       }
 
       const assistantRecord = {
-        id: uid('msg'), role: 'assistant', content: answer.text, at: now(),
+        id: uid('msg'),
+        role: 'assistant',
+        content: answer.text,
+        at: now(),
         meta: {
-          channel, model: answer.model, usage: answer.usage, costRub: answer.costRub,
-          reasoning: answer.reasoning || '', files: parsed.files.map((file) => file.path),
+          channel,
+          model: answer.model,
+          usage: answer.usage,
+          costRub: answer.costRub,
+          reasoning: answer.reasoning || '',
+          recovered: Boolean(answer.recovered),
+          files: parsed.files.map((file) => file.path),
           guard: guard ? { status: guard.status, reduction: guard.reduction, issues: guard.issues } : null,
           hasRequirements: Boolean(parsed.requirements)
         }
@@ -332,15 +601,38 @@ export function createChat(deps = {}) {
       state.parsed = parsed;
       state.preview = parsed.files;
       state.guard = guard;
+      state.lastCost = Number(answer.costRub) || 0;
 
-      if (economy && typeof economy.record === 'function') {
-        await economy.record(answer.costRub, 'total').catch(() => null);
+      const usage = answer.usage || {};
+      const tokensIn = (Number(session.tokens && session.tokens.in) || 0) + (Number(usage.prompt_tokens) || 0);
+      const tokensOut = (Number(session.tokens && session.tokens.out) || 0) + (Number(usage.completion_tokens) || 0);
+      const sessionCost = Number(((Number(session.cost) || 0) + (Number(answer.costRub) || 0)).toFixed(6));
+      const requests = (Number(session.requests) || 0) + 1;
+      const patched = await patchSession(session.id, { tokens: { in: tokensIn, out: tokensOut }, cost: sessionCost, requests });
+      if (patched) {
+        state.sessions[channel] = patched;
+        const index = (state.branches[channel] || []).findIndex((branch) => branch.id === patched.id);
+        if (index >= 0) state.branches[channel][index] = patched;
       }
 
-      emit('chat:answer', { note: parsed.commitMessage || '' });
+      if (economy && typeof economy.record === 'function') {
+        await economy.record(answer.costRub, channel, {
+          prompt_tokens: usage.prompt_tokens,
+          completion_tokens: usage.completion_tokens,
+          requests: 1
+        }).catch(() => null);
+      }
+
+      emit('chat:answer', { note: parsed.commitMessage || extractCommitLine(answer.text) });
       return {
-        ok: true, channel, text: answer.text, files: parsed.files,
-        guard, requirements: parsed.requirements, costRub: answer.costRub, usage: answer.usage
+        ok: true,
+        channel,
+        text: answer.text,
+        files: parsed.files,
+        guard,
+        requirements: parsed.requirements,
+        costRub: answer.costRub,
+        usage: answer.usage
       };
     } catch (error) {
       state.lastError = String((error && error.message) || error);
@@ -348,6 +640,7 @@ export function createChat(deps = {}) {
       throw error;
     } finally {
       state.busy = false;
+      setProgress(false);
       emit('chat:idle');
     }
   }
@@ -355,6 +648,7 @@ export function createChat(deps = {}) {
   function stop() {
     if (state.client && typeof state.client.abort === 'function') state.client.abort();
     state.busy = false;
+    setProgress(false);
     emit('chat:stopped');
     return true;
   }
@@ -372,7 +666,9 @@ export function createChat(deps = {}) {
       if (cut) lines.push((message.role === 'user' ? 'Запрос' : 'Ответ') + ': ' + cut.slice(0, 260));
     }
     const resume = {
-      id: uid('msg'), role: 'assistant', at: now(),
+      id: uid('msg'),
+      role: 'assistant',
+      at: now(),
       content: 'Резюме предыдущей переписки (длинный код убран):\n' + lines.slice(-12).join('\n'),
       meta: { channel, compacted: true, removed: old.length }
     };
@@ -388,7 +684,10 @@ export function createChat(deps = {}) {
     const session = await ensureSession(channel, false);
     if (session) await patchSession(session.id, { messages: [] });
     state.messages[channel] = [];
-    if (channel === state.room) { state.guard = null; state.preview = []; }
+    if (channel === state.room) {
+      state.guard = null;
+      state.preview = [];
+    }
     emit('chat:cleared', { note: channel });
     return { cleared: true, channel };
   }
@@ -422,13 +721,25 @@ export function createChat(deps = {}) {
     return send(text, { channel });
   }
 
-  function passTzToTechnician() {
+  function passTzToTechnician(messageId = null) {
     const messages = state.messages.theorist || [];
-    const last = [...messages].reverse().find((message) => message.role === 'assistant');
-    if (!last) throw new Error('chat: Теоретик ещё не ответил');
-    const requirement = extractRequirements(last.content) || (TZ_MARKER + '\n' + last.content.slice(0, 4000));
-    setRoom('technician');
-    return { prompt: 'Выполни ТЗ Теоретика:\n\n' + requirement, channel: 'technician' };
+    let message = null;
+    if (messageId) message = messages.find((item) => item.id === messageId) || null;
+    if (!message) {
+      for (let i = messages.length - 1; i >= 0; i -= 1) {
+        if (messages[i].role === 'assistant') { message = messages[i]; break; }
+      }
+    }
+    if (!message) throw new Error('chat: Теоретик ещё не ответил');
+
+    const requirement = extractRequirements(message.content);
+    const prompt = requirement
+      ? 'Выполни ТЗ Теоретика:\n\n' + requirement
+      : 'Выполни задачу по идее Теоретика:\n\n' + String(message.content || '').trim();
+
+    state.room = 'technician';
+    emit('chat:room');
+    return { prompt, channel: 'technician', sourceId: message.id };
   }
 
   async function commit(options = {}) {
@@ -437,7 +748,7 @@ export function createChat(deps = {}) {
     const decision = options.decision || null;
     if (state.guard && state.guard.status === 'warn' && !decision) {
       emit('chat:guard', { note: formatGuardReport(state.guard) });
-      return { applied: false, needsConfirmation: true, guard: state.guard, files: state.preview.map((f) => f.path) };
+      return { applied: false, needsConfirmation: true, guard: state.guard, files: state.preview.map((file) => file.path) };
     }
     if (decision === 'restore') {
       emit('chat:commit-rejected');
@@ -480,27 +791,75 @@ export function createChat(deps = {}) {
   }
 
   return {
-    state, getState, load, setRoom, setTariff,
-    setRoute, resolveRoute: (channel) => resolveChannelRoute(state.gateway, channel || state.room),
-    attach, detach, clearAttachments,
-    ensureSession, send, stop, compact, clearRoom, retry, editMessage,
-    passTzToTechnician, commit, rollback
+    state,
+    getState,
+    getStats,
+    load,
+    setRoom,
+    setTariff,
+    setRoute,
+    resolveRoute: (channel) => resolveChannelRoute(state.gateway, channel || state.room),
+    listBranches,
+    switchBranch,
+    newChat,
+    summarizeBranch,
+    attach,
+    detach,
+    clearAttachments,
+    ensureSession,
+    appendExternal,
+    send,
+    stop,
+    compact,
+    clearRoom,
+    retry,
+    editMessage,
+    passTzToTechnician,
+    commit,
+    rollback
   };
 }
 
+/* ---------- РЕНДЕР ---------- */
+
 export function renderChat(root, chat, options = {}) {
   if (!root) throw new Error('renderChat: нужен корневой элемент');
-  const { ui = null, onNotice = () => {} } = options;
+  const { ui = null, onNotice = () => {}, onPasteToComposer = null } = options;
   const dialogs = ui || (typeof window !== 'undefined' ? window.DFUI : null);
 
+  if (root.__dfProgressTimer) {
+    clearInterval(root.__dfProgressTimer);
+    root.__dfProgressTimer = null;
+  }
+
   const draw = () => {
-    const state = chat.getState();
-    const channel = state.room;
+    const shell = chat.getState();
+    const channel = shell.room;
     const meta = CHANNEL_META[channel];
     const messages = chat.state.messages[channel] || [];
+    const stats = shell.stats;
 
-    const head = '<div class="chat-room-head"><b>' + escapeHtml(meta.label) + '</b>'
-      + '<span class="chat-room-sub">' + escapeHtml(meta.sub) + ' · сообщений ' + messages.length + '</span></div>';
+    const branchOptions = shell.branches.length
+      ? shell.branches.map((branch) => {
+        const title = branch.title || meta.title;
+        const mark = branch.mode === 'summary' ? ' · выжимка' : (branch.mode === 'clean' ? ' · чистый' : '');
+        return '<option value="' + escapeHtml(branch.id) + '"' + (branch.id === shell.activeBranchId ? ' selected' : '') + '>'
+          + escapeHtml(title) + escapeHtml(mark) + ' (' + numerate(branch.messages || 0) + ' сообщ.)</option>';
+      }).join('')
+      : '<option value="">веток пока нет</option>';
+
+    const toolbar = '<div data-df-toolbar style="display:flex;flex-direction:column;gap:6px;padding:8px;background:#10141C;border:1px solid #18202C;border-radius:12px">'
+      + '<div style="display:flex;align-items:center;gap:6px">'
+      + '<select data-df-branch aria-label="Ветка чата" style="flex:1 1 auto;min-width:0;min-height:38px;padding:8px 10px;background:#161C26;color:#E9EFF8;border:1px solid #222C3A;border-radius:9px;font-size:12.5px">'
+      + branchOptions + '</select>'
+      + '<button type="button" data-df-newchat style="flex:0 0 auto;padding:9px 12px;font-size:12.5px;font-weight:650;color:#05122B;background:linear-gradient(180deg,#6E9BFF,#4C7DFF);border-radius:9px">+ Новый чат</button>'
+      + '</div>'
+      + '<div style="display:flex;flex-wrap:wrap;gap:8px;font:11px/1.4 ui-monospace,monospace;color:#6B788C">'
+      + '<span>Чат: ' + numerate(stats.chat.chatTokens) + ' ток · ' + money(stats.chat.chatRub) + '</span>'
+      + '<span style="color:#8FA7C8">Режим «' + escapeHtml(meta.label) + '»: ' + numerate(stats.mode.tokens) + ' ток · ' + escapeHtml(stats.mode.rubText || money(stats.mode.rub)) + '</span>'
+      + '<span style="color:#FFB020">Всего по проекту: ' + escapeHtml(stats.project.rubText || money(stats.project.rub)) + '</span>'
+      + '</div>'
+      + '</div>';
 
     const body = messages.length
       ? messages.map((message) => {
@@ -512,11 +871,15 @@ export function renderChat(root, chat, options = {}) {
         const reasoning = message.meta && message.meta.reasoning
           ? '<details class="spoiler" data-reasoning><summary>внутренние мысли</summary><pre>' + escapeHtml(message.meta.reasoning) + '</pre></details>'
           : '';
+        const tzButton = !isUser && channel === 'theorist'
+          ? '<button class="ghost-btn" type="button" data-act="pass-tz" data-id="' + escapeHtml(message.id) + '">Передать ТЗ Технику ➔</button>'
+          : '';
         const actions = isUser
           ? '<button class="ghost-btn" type="button" data-act="edit" data-id="' + escapeHtml(message.id) + '">Изменить</button>'
             + '<button class="ghost-btn" type="button" data-act="copy" data-id="' + escapeHtml(message.id) + '">Копировать</button>'
           : '<button class="ghost-btn" type="button" data-act="copy" data-id="' + escapeHtml(message.id) + '">Копировать</button>'
-            + '<button class="ghost-btn" type="button" data-act="retry">Повторить</button>';
+            + '<button class="ghost-btn" type="button" data-act="retry">Повторить</button>'
+            + tzButton;
         return '<article class="msg msg--' + (isUser ? 'user' : 'ai') + ' msg--' + channel + '" data-msg="' + escapeHtml(message.id) + '">'
           + '<span class="msg__role">' + escapeHtml(says) + '</span>'
           + '<div class="msg__bubble">' + formatMessageHtml(message.content) + files + reasoning + '</div>'
@@ -524,17 +887,25 @@ export function renderChat(root, chat, options = {}) {
       }).join('')
       : '<div class="feed-note">' + escapeHtml(meta.hint) + '</div>';
 
-    const attachments = state.attachments.length
-      ? '<div class="chat-attach">' + state.attachments.map((file) =>
+    const progress = shell.progress && shell.progress.active
+      ? '<div data-df-progress style="display:flex;align-items:center;gap:8px;padding:10px 12px;background:rgba(91,140,255,.12);border:1px solid rgba(91,140,255,.4);border-radius:12px;font-size:12.5px;color:#CFE3FF">'
+        + '<span data-df-progress-spin style="display:inline-block;width:14px;height:14px;border:2px solid rgba(207,227,255,.25);border-top-color:#6E9BFF;border-radius:50%;animation:dfSpin .8s linear infinite"></span>'
+        + '<span data-df-progress-stage>⏳ ' + escapeHtml(shell.progress.stage || 'Работаю') + '…</span>'
+        + '<span data-df-progress-sec style="margin-left:auto;font:11px/1 ui-monospace,monospace;color:#9BA8BC">0с</span>'
+        + '</div>'
+      : '';
+
+    const attachments = shell.attachments.length
+      ? '<div class="chat-attach">' + shell.attachments.map((file) =>
         '<button class="chip" type="button" data-detach="' + escapeHtml(file.path) + '">' + escapeHtml(file.path) + ' ✕</button>'
       ).join('') + '</div>'
       : '';
 
-    const preview = state.preview.length
+    const preview = shell.preview.length
       ? '<div class="chat-preview"><b>Предпросмотр изменений</b><div class="chat-preview__list">'
-        + state.preview.map((file) => '<code>' + escapeHtml(file.path) + '</code>').join(' ') + '</div>'
-        + (state.guard && state.guard.status === 'warn'
-          ? '<p class="chat-guard">' + escapeHtml(formatGuardReport(state.guard)) + '</p>'
+        + shell.preview.map((path) => '<code>' + escapeHtml(path) + '</code>').join(' ') + '</div>'
+        + (shell.guard && shell.guard.status === 'warn'
+          ? '<p class="chat-guard">' + escapeHtml(formatGuardReport(shell.guard)) + '</p>'
             + '<div class="chat-preview__row">'
             + '<button class="ghost-btn" type="button" data-act="commit" data-decision="confirm">Подтвердить сокращение (рефакторинг)</button>'
             + '<button class="ghost-btn" type="button" data-act="commit" data-decision="restore">Вернуть полный код без сокращений</button></div>'
@@ -542,24 +913,49 @@ export function renderChat(root, chat, options = {}) {
         + '</div>'
       : '';
 
-    const tzButton = channel === 'theorist' && messages.some((message) => message.role === 'assistant')
-      ? '<div class="chat-preview__row"><button class="send-btn" type="button" data-act="pass-tz">Передать ТЗ Технику ➔</button></div>'
-      : '';
-
     const route = chat.resolveRoute(channel);
-    const footer = '<div class="chat-route">маршрут: ' + escapeHtml(route.source === 'channel' ? 'свой канал' : 'общий проект')
+    const footer = '<div class="chat-route">маршрут: '
+      + escapeHtml(route.source === 'channel' ? 'свой канал' : 'общий проект')
       + ' · ' + escapeHtml(route.model || 'модель не задана') + '</div>';
 
-    root.innerHTML = head + body + attachments + tzButton + preview + footer;
+    root.innerHTML = toolbar + body + progress + attachments + preview + footer;
+
+    const progressNode = root.querySelector('[data-df-progress]');
+    const secondsNode = root.querySelector('[data-df-progress-sec]');
+    if (progressNode && secondsNode) {
+      const startedAt = shell.progress.startedAt || Date.now();
+      const tick = () => {
+        if (!secondsNode.isConnected) return;
+        secondsNode.textContent = Math.max(0, Math.floor((Date.now() - startedAt) / 1000)) + 'с';
+      };
+      tick();
+      root.__dfProgressTimer = setInterval(tick, 300);
+    }
   };
+
+  const numerate = (value) => numFmt(value, 0);
+  const money = (value) => numFmt(value, 2) + ' ₽';
 
   if (!root.__dfChatBound) {
     root.__dfChatBound = true;
+
     root.addEventListener('click', async (event) => {
       const target = event.target;
       if (!target || !target.closest) return;
+
       const detachBtn = target.closest('[data-detach]');
-      if (detachBtn) { chat.detach(detachBtn.getAttribute('data-detach')); draw(); return; }
+      if (detachBtn) {
+        chat.detach(detachBtn.getAttribute('data-detach'));
+        draw();
+        return;
+      }
+
+      const newChatBtn = target.closest('[data-df-newchat]');
+      if (newChatBtn) {
+        openNewChatDialog(chat, dialogs, onNotice, draw);
+        return;
+      }
+
       const btn = target.closest('[data-act]');
       if (!btn) return;
       const act = btn.getAttribute('data-act');
@@ -571,33 +967,44 @@ export function renderChat(root, chat, options = {}) {
       try {
         if (act === 'copy') {
           const message = messages.find((item) => item.id === id);
-          if (message && navigator.clipboard) await navigator.clipboard.writeText(message.content);
-          onNotice('Скопировано');
+          if (message) {
+            const ok = await copyText(message.content);
+            onNotice(ok ? 'Скопировано' : 'Копирование не удалось', ok ? 'ok' : 'error');
+          }
         } else if (act === 'retry') {
           await chat.retry();
+        } else if (act === 'pass-tz') {
+          const result = chat.passTzToTechnician(id);
+          if (typeof onPasteToComposer === 'function') onPasteToComposer(result.prompt);
+          else {
+            const input = document.getElementById('promptInput');
+            if (input) {
+              input.value = result.prompt;
+              input.dispatchEvent(new Event('input'));
+              input.focus();
+            }
+          }
+          onNotice('ТЗ вставлено в поле ввода — проверьте и нажмите Отправить', 'ok');
         } else if (act === 'edit') {
           const message = messages.find((item) => item.id === id);
           if (!message) return;
-          const body = '<label class="pult-row__label">Правка запроса</label>'
-            + '<textarea id="chatEditText" class="doctor__textarea" rows="8">' + escapeHtml(message.content) + '</textarea>';
+          const body = '<label class="field"><span class="field__label">Правка запроса</span>'
+            + '<textarea id="chatEditText" class="doctor__textarea" rows="8">' + escapeHtml(message.content) + '</textarea></label>';
           dialogs.openModal('Изменить и отправить', body, [{
-            label: 'Переотправить', primary: true, close: false,
+            label: 'Переотправить',
+            primary: true,
+            close: false,
             onClick: async () => {
               const area = document.getElementById('chatEditText');
-              const text = area ? area.value : '';
+              const value = area ? area.value : '';
               if (dialogs && dialogs.closeModal) dialogs.closeModal();
-              await chat.editMessage(id, text);
+              await chat.editMessage(id, value);
               draw();
             }
           }]);
         } else if (act === 'commit') {
-          const res = await chat.commit({ decision });
-          onNotice(res.applied ? 'Запушено: ' + res.files.length + ' файл(ов)' : 'Нужно подтверждение Diff Guard');
-        } else if (act === 'pass-tz') {
-          const res = chat.passTzToTechnician();
-          const input = document.getElementById('promptInput');
-          if (input) { input.value = res.prompt; input.dispatchEvent(new Event('input')); }
-          onNotice('ТЗ перенесено в комнату Техника');
+          const result = await chat.commit({ decision });
+          onNotice(result.applied ? 'Запушено: ' + result.files.length + ' файл(ов)' : 'Нужно подтверждение Diff Guard');
         }
       } catch (error) {
         onNotice(String((error && error.message) || error), 'error');
@@ -606,8 +1013,69 @@ export function renderChat(root, chat, options = {}) {
         draw();
       }
     });
+
+    root.addEventListener('change', async (event) => {
+      const target = event.target;
+      if (!target || !target.getAttribute) return;
+      const branchId = target.getAttribute('data-df-branch') !== null ? target.value : null;
+      if (branchId === null) return;
+      try {
+        await chat.switchBranch(chat.getState().room, branchId);
+        draw();
+      } catch (error) {
+        onNotice(String((error && error.message) || error), 'error');
+      }
+    });
   }
 
   draw();
   return { redraw: draw, chat };
+}
+
+function openNewChatDialog(chat, dialogs, onNotice, redraw) {
+  const shell = chat.getState();
+  const channel = shell.room;
+  const label = CHANNEL_META[channel].label;
+  const body = '<p class="modal-text">Новая независимая ветка в режиме «' + escapeHtml(label) + '».</p>'
+    + '<div style="display:flex;flex-direction:column;gap:10px">'
+    + '<div class="panel" style="padding:10px;background:#161C26;border:1px solid #222C3A;border-radius:10px">'
+    + '<b style="font-size:13px">1. С чистого листа</b>'
+    + '<p class="panel__hint" style="margin:0">Пустая ветка без старой переписки. Помощник опирается только на ARCHITECTURE.md, DEVLOG.md и .ai-rules.md.</p>'
+    + '<button class="web-btn send-btn" type="button" data-newchat-mode="clean" style="margin-top:6px">Создать пустую ветку</button>'
+    + '</div>'
+    + '<div class="panel" style="padding:10px;background:#161C26;border:1px solid #222C3A;border-radius:10px">'
+    + '<b style="font-size:13px">2. С переносом выжимки итогов</b>'
+    + '<p class="panel__hint" style="margin:0">Один микро-запрос сожмёт прошлый диалог в 4–5 строк принятых решений и положит их стартовой заметкой нового чата.</p>'
+    + '<div style="display:flex;gap:6px;flex-wrap:wrap;margin-top:6px">'
+    + '<button class="ghost-btn" type="button" data-newchat-mode="summary">С выжимкой</button>'
+    + '<button class="ghost-btn" type="button" data-newchat-mode="summary-devlog">С выжимкой + DEVLOG.md</button>'
+    + '</div></div></div>';
+
+  dialogs.openModal('+ Новый чат · ' + label, body, [{ label: 'Отмена', close: true }]);
+
+  const modal = document.getElementById('modalBody');
+  if (!modal || modal.__dfNewChatBound) return;
+  modal.__dfNewChatBound = true;
+
+  modal.addEventListener('click', async (event) => {
+    const btn = event.target && event.target.closest ? event.target.closest('[data-newchat-mode]') : null;
+    if (!btn) return;
+    const mode = btn.getAttribute('data-newchat-mode');
+    btn.disabled = true;
+    try {
+      const result = await chat.newChat(channel, {
+        mode: mode === 'clean' ? 'clean' : 'summary',
+        writeDevlog: mode === 'summary-devlog'
+      });
+      dialogs.closeModal();
+      onNotice(result.mode === 'summary'
+        ? 'Новый чат с выжимкой создан'
+        : 'Новый чистый чат создан', 'ok');
+      redraw();
+    } catch (error) {
+      onNotice(String((error && error.message) || error), 'error');
+    } finally {
+      btn.disabled = false;
+    }
+  });
 }
