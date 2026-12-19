@@ -1,7 +1,8 @@
 /**
  * DualForge AI — onboarding.js
- * Мастер старта (учитель-путеводитель, 5 шагов, можно свернуть/пропустить),
- * «Быстрый выбор» площадки, вкладки «Ключи» (5 ИИ-модулей + 4 тарифа) и «Проекты».
+ * Мастер старта как полноэкранный оверлей: фиксированная шапка (×, шаг 1/5),
+ * прокручиваемое тело, закреплённый подвал (Назад / Пропустить / Далее).
+ * Плюс «Быстрый выбор» площадки, вкладки «Ключи» и «Проекты».
  */
 
 import { now, listGateways, saveGateway, saveGithubToken, listProjects, saveProject, deleteProject } from './db.js';
@@ -39,11 +40,11 @@ export const CURATOR_STEPS = Object.freeze([
       title: '📖 Подсказка учителя: где взять ключ и как это работает',
       points: [
         'В «Быстром выборе» нажми площадку и «Подставить шаблон в поля» — Base URL, валюта, модели и цены появятся в форме.',
-        'Ключ берётся в личном кабинете площадки, раздел «API keys» / «Ключи». На телефоне открой сайт площадки в браузере, войди и скопируй строку вида sk-...',
+        'Ключ берётся в личном кабинете площадки, раздел «API keys» / «Ключи». На телефоне удобно скопировать строку вида sk-... прямо из браузера.',
         'Один ключ обслуживает все проекты — второй раз его вводить не нужно, он хранится в разделе «Ключи».',
-        'Кнопка «Проверить ключ (ping)» делает настоящий короткий запрос (max_tokens 200) и читает reasoning_content у рассуждающих моделей.',
-        'Любое поле остаётся открытым: шаблон только заполняет форму, но никогда не перезаписывает твои правки при сохранении.',
-        'Пустое поле модели не блокирует сохранение: подставится копеечная ' + FALLBACK_MODEL + ' (' + FALLBACK_PRICING.priceIn + ' / ' + FALLBACK_PRICING.priceOut + ').'
+        'Кнопка «Проверить ключ (ping)» делает настоящий короткий запрос и читает reasoning_content у рассуждающих моделей.',
+        'Любое поле остаётся открытым: шаблон только заполняет форму и никогда не перезаписывает твои правки при сохранении.',
+        'Пустая модель не блокирует сохранение: подставится копеечная ' + FALLBACK_MODEL + ' (' + FALLBACK_PRICING.priceIn + ' / ' + FALLBACK_PRICING.priceOut + ').'
       ]
     }
   },
@@ -56,10 +57,10 @@ export const CURATOR_STEPS = Object.freeze([
       title: '📖 Подсказка учителя: где взять токен и что отметить',
       points: [
         'На телефоне: github.com → Settings → Developer settings → Personal access tokens → Tokens (classic) → Generate new token.',
-        'Обязательные галочки: repo (полный доступ к репозиториям) и workflow (права на .github/workflows, иначе APK не соберётся).',
-        'Owner — это твой логин или организация: github.com/USERNAME/REPO. Ветка обычно main.',
+        'Обязательные галочки: repo (доступ к репозиториям) и workflow (права на .github/workflows, иначе APK не соберётся).',
+        'Owner — твой логин или организация: github.com/USERNAME/REPO. Ветка обычно main.',
         'Токен показывается один раз — скопируй сразу. Вид: ghp_... (classic) или github_pat_... (fine-grained).',
-        'Репозиторий может быть пустым: проверка доступа вернёт «запись разрешена» и не выдаст ложную 409. Первый файл создаст коммиттер.',
+        'Репозиторий может быть пустым: проверка скажет «запись разрешена» и не выдаст ложную ошибку прав.',
         'Токен хранится в пуле шлюза: один GitHub-токен снова работает для многих проектов.'
       ]
     }
@@ -70,13 +71,13 @@ export const CURATOR_STEPS = Object.freeze([
     title: 'Инициализация памяти',
     hint: 'Три файла памяти — карта проекта, журнал и правила. Существующие файлы не перезаписываются.',
     teacher: {
-      title: '📖 Подсказка учителя: зачем нужны три файла памяти',
+      title: '📖 Подсказка учителя: зачем три файла памяти',
       points: [
-        'ARCHITECTURE.md — карта модулей: кто за что отвечает, какие контракты нельзя ломать. Список файлов обновляется автоматически в блоке DF:TREE.',
-        'DEVLOG.md — журнал разработки: что сделано и почему. Экономит токены: модель читает историю, а не переспрашивает.',
-        '\.ai-rules.md — правила проекта: размер модулей 150–300 строк, файл выдаётся целиком, экспорты не меняются.',
-        'Память читает Техник и Доктор, поэтому ответы попадают в архитектуру, а не в воздух.',
-        'Кнопка «Инициализировать память» создаёт только отсутствующие файлы — твои тексты остаются нетронутыми.'
+        'ARCHITECTURE.md — карта модулей: кто за что отвечает и какие контракты нельзя ломать. Список файлов обновляется в блоке DF:TREE.',
+        'DEVLOG.md — журнал разработки: что сделано и почему. Экономит токены — модель читает историю, а не переспрашивает.',
+        '.ai-rules.md — правила проекта: модули 150–300 строк, файл выдаётся целиком, экспорты не меняются.',
+        'Память читают Техник и Доктор, поэтому ответы попадают в архитектуру, а не в воздух.',
+        'Кнопка создаёт только отсутствующие файлы — твои тексты остаются нетронутыми.'
       ]
     }
   },
@@ -89,10 +90,10 @@ export const CURATOR_STEPS = Object.freeze([
       title: '📖 Подсказка учителя: как сэкономить бюджет на старте',
       points: [
         'Пиши идею коротко и по делу: лишние абзацы — это лишние входные токены в каждом запросе.',
-        'Начинай на тарифе «Эконом» (модель ' + FALLBACK_MODEL + '), код — на «Знатоке»: так тратится в разы меньше.',
+        'Начинай на тарифе «Эконом» (' + FALLBACK_MODEL + '), код — на «Знатоке»: так тратится в разы меньше.',
         'Глубину памяти чата держи 2–4 сообщения: старый код автоматически вырезается из истории.',
-        'Теоретик формирует ТЗ в блоке === ТЗ ДЛЯ ТЕХНИКА ===, и Техник получает задачу одной кнопкой — без повторов описания.',
-        'Лимит бюджета и прогноз цены видны в «Ключи → Экономика»: там же настраивается предупреждающий порог.'
+        'Теоретик формирует ТЗ в блоке === ТЗ ДЛЯ ТЕХНИКА ===, и Техник получает задачу одной кнопкой.',
+        'Предупреждающий лимит бюджета настраивается в «Ключи → Экономика».'
       ]
     }
   },
@@ -100,15 +101,15 @@ export const CURATOR_STEPS = Object.freeze([
     id: 'start',
     index: 5,
     title: 'Первый коммит и старт',
-    hint: 'Создаём проект в два клика и открываем чат. Первый коммит сделает сборка APK.',
+    hint: 'Готово: создаём проект и открываем чат. Первый APK соберёт GitHub Actions.',
     teacher: {
       title: '📖 Подсказка учителя: что произойдёт после нажатия',
       points: [
-        'Создаётся профиль проекта: репозиторий, ветка, шлюз и счётчик расходов (общие и на лечение ошибок).',
-        'GitHub Actions соберёт app-debug.apk: файл появится в Artifacts запуска, ссылка — в «Докторе» и шапке 🌐.',
+        'Создаётся профиль проекта: репозиторий, ветка, шлюз и счётчики расходов (общие и на лечение ошибок).',
+        'GitHub Actions соберёт app-debug.apk — файл появится в Artifacts запуска, ссылка в «Докторе» и шапке 🌐.',
         'Перед каждым коммитом создаётся снапшот (до 50 версий) — откат доступен в «История версий».',
         'Ошибки сборки лечатся в «Докторе»: он сам заберёт аннотации упавшего шага и предложит патч.',
-        'Позже новый проект поднимается в два клика: ключ и токен уже сохранены.'
+        'Новый проект позже поднимается в два клика: ключ и токен уже сохранены.'
       ]
     }
   }
@@ -180,6 +181,12 @@ export async function initProjectMemory(gh, options = {}) {
 
 export function createOnboarding(deps = {}) {
   const { eco = null, onNotice = () => {}, onEvent = () => {} } = deps;
+
+  const ecoRef = () => {
+    const value = typeof eco === 'function' ? eco() : eco;
+    return value && typeof value.applyTemplateToGateway === 'function' ? value : null;
+  };
+
   const state = {
     step: 1,
     busy: false,
@@ -223,8 +230,7 @@ export function createOnboarding(deps = {}) {
   };
 
   function setDraft(patch = {}) {
-    const next = { ...state.draft, ...patch };
-    state.draft = next;
+    state.draft = { ...state.draft, ...patch };
     if (patch.templateId) state.templateId = patch.templateId;
     if (patch.provider && GATEWAY_TEMPLATES[patch.provider] && !patch.baseUrl) {
       const tpl = GATEWAY_TEMPLATES[patch.provider];
@@ -235,9 +241,8 @@ export function createOnboarding(deps = {}) {
   }
 
   function setStep(step) {
-    const next = Math.min(CURATOR_STEPS.length, Math.max(1, Number(step) || 1));
-    state.step = next;
-    emit('onboarding:step', { note: String(next) });
+    state.step = Math.min(CURATOR_STEPS.length, Math.max(1, Number(step) || 1));
+    emit('onboarding:step', { note: String(state.step) });
     return state.step;
   }
 
@@ -282,7 +287,8 @@ export function createOnboarding(deps = {}) {
         || (patch.models[0] && patch.models[0].id)
         || ''
     });
-    if (eco) await eco.applyTemplateToGateway(templateId).catch(() => null);
+    const economy = ecoRef();
+    if (economy) await economy.applyTemplateToGateway(templateId).catch(() => null);
     if (state.gatewayId) {
       await saveGateway({
         id: state.gatewayId,
@@ -351,8 +357,10 @@ export function createOnboarding(deps = {}) {
       });
       state.access = result;
       if (result.ok && state.gatewayId && state.draft.token) {
-        await saveGithubToken(state.gatewayId, { label: 'GitHub · ' + state.draft.owner + '/' + state.draft.repo, token: state.draft.token })
-          .catch(() => null);
+        await saveGithubToken(state.gatewayId, {
+          label: 'GitHub · ' + state.draft.owner + '/' + state.draft.repo,
+          token: state.draft.token
+        }).catch(() => null);
       }
       emit('onboarding:access', { note: String(result.reason || result.status || '') });
       return result;
@@ -429,14 +437,26 @@ export function createOnboarding(deps = {}) {
 
 export function renderOnboarding(root, onboarding, options = {}) {
   if (!root) throw new Error('renderOnboarding: нужен корневой элемент');
-  const { onNotice = () => {}, onDone = () => {}, eco = null } = options;
+
+  root.classList.add('curator-overlay');
+  root.hidden = false;
+
+  const getOptions = () => root.__dfCuratorOptions || {};
+  root.__dfCuratorOptions = {
+    onNotice: options.onNotice || (() => {}),
+    onDone: options.onDone || (() => {}),
+    onClose: options.onClose || (() => {}),
+    eco: options.eco || null
+  };
 
   const draw = () => {
-    const s = onboarding.getState();
-    const draft = s.draft;
-    const step = s.step;
+    const opts = getOptions();
+    const state = onboarding.getState();
+    const draft = state.draft;
+    const step = state.step;
+    const total = CURATOR_STEPS.length;
     const meta = CURATOR_STEPS[step - 1] || CURATOR_STEPS[0];
-    const template = platformTemplate(s.templateId);
+    const template = platformTemplate(state.templateId);
 
     const progress = CURATOR_STEPS.map((item) => {
       const cls = item.index === step ? 'is-active' : (item.index < step ? 'is-done' : '');
@@ -464,12 +484,15 @@ export function renderOnboarding(root, onboarding, options = {}) {
         + '<button class="ghost-btn" type="button" data-act="ping">Проверить ключ (ping)</button>'
         + '<button class="ghost-btn" type="button" data-act="save-gateway">Сохранить шлюз</button>'
         + '</div>'
-        + '<p class="panel__hint">Валюта шаблона: ' + esc(template.currency) + ' · режим «цены в рублях»: ' + (template.rubMode ? 'вкл' : 'выкл') + '</p>'
-        + (s.substituted ? '<div class="curator-note">Пустая модель заменена на ' + esc(s.substituted) + ' (' + esc(FALLBACK_PRICING.priceIn) + ' / ' + esc(FALLBACK_PRICING.priceOut) + ')</div>' : '')
-        + (s.ping
-          ? '<div class="curator-note">' + (s.ping.ok
-            ? 'Ок · ' + esc(s.ping.model || draft.model) + ' · ' + esc(s.ping.latencyMs) + ' мс · ' + esc(String(s.ping.answer || s.ping.reasoning || '').slice(0, 180))
-            : 'Ошибка: ' + esc(s.ping.reason || s.ping.status))
+        + '<p class="panel__hint">Валюта шаблона: ' + esc(template.currency) + ' · «цены в рублях»: ' + (template.rubMode ? 'вкл' : 'выкл') + '</p>'
+        + (state.substituted
+          ? '<div class="curator-note">Пустая модель заменена на ' + esc(state.substituted) + ' (' + esc(FALLBACK_PRICING.priceIn) + ' / ' + esc(FALLBACK_PRICING.priceOut) + ')</div>'
+          : '')
+        + (state.ping
+          ? '<div class="curator-note">' + (state.ping.ok
+            ? 'Ок · ' + esc(state.ping.model || draft.model) + ' · ' + esc(state.ping.latencyMs) + ' мс · '
+              + esc(String(state.ping.answer || state.ping.reasoning || '').slice(0, 180))
+            : 'Ошибка: ' + esc(state.ping.reason || state.ping.status))
             + '</div>'
           : '');
     } else if (step === 2) {
@@ -482,19 +505,19 @@ export function renderOnboarding(root, onboarding, options = {}) {
         + '<label class="field"><span class="field__label">GitHub-токен</span>'
         + '<input type="password" spellcheck="false" data-draft="token" value="" placeholder="' + (draft.token ? 'токен сохранён' : 'ghp_... / github_pat_...') + '"></label>'
         + '<div class="curator-row"><button class="ghost-btn" type="button" data-act="check-repo">Проверить доступ</button></div>'
-        + (s.access
-          ? '<div class="curator-note">' + (s.access.ok
-            ? 'Чтение: ' + (s.access.canRead ? 'да' : 'нет') + ' · Запись: ' + (s.access.canWrite ? 'да' : 'нет')
-              + (s.access.empty ? ' · репозиторий пуст — это норма' : ' · ветка ' + esc(s.access.branch || draft.branch))
-            : 'Ошибка: ' + esc(s.access.reason))
+        + (state.access
+          ? '<div class="curator-note">' + (state.access.ok
+            ? 'Чтение: ' + (state.access.canRead ? 'да' : 'нет') + ' · Запись: ' + (state.access.canWrite ? 'да' : 'нет')
+              + (state.access.empty ? ' · репозиторий пуст — это норма' : ' · ветка ' + esc(state.access.branch || draft.branch))
+            : 'Ошибка: ' + esc(state.access.reason))
             + '</div>'
           : '');
     } else if (step === 3) {
       form = '<p class="panel__hint">Создаём ARCHITECTURE.md, DEVLOG.md и .ai-rules.md. Существующие файлы не перезаписываются.</p>'
         + '<div class="curator-row"><button class="ghost-btn" type="button" data-act="init-memory">Инициализировать память</button></div>'
-        + (s.memory
-          ? '<div class="curator-note">' + (s.memory.committed
-            ? 'Создано: ' + esc((s.memory.paths || []).join(', '))
+        + (state.memory
+          ? '<div class="curator-note">' + (state.memory.committed
+            ? 'Создано: ' + esc((state.memory.paths || []).join(', '))
             : 'Память уже готова — ничего не изменено')
             + '</div>'
           : '');
@@ -506,40 +529,49 @@ export function renderOnboarding(root, onboarding, options = {}) {
     } else {
       form = '<div class="curator-note">Шлюз: ' + esc(draft.label || '—') + ' · модель: ' + esc(draft.model || FALLBACK_MODEL)
         + '<br>Репозиторий: ' + esc((draft.owner || '—') + '/' + (draft.repo || '—')) + ' · ветка ' + esc(draft.branch || 'main')
-        + '</div>'
-        + '<div class="curator-row"><button class="send-btn" type="button" data-act="create">Создать проект и открыть чат</button></div>';
+        + '<br>Память: ' + (state.memory && state.memory.committed ? 'создана' : 'будет создана при необходимости')
+        + '</div>';
     }
 
-    root.innerHTML = '<section class="curator">'
-      + '<header class="curator__head"><h2>Мастер старта</h2>'
-      + '<div class="curator-row">'
-      + '<button class="ghost-btn" type="button" data-act="collapse">Свернуть</button>'
-      + '<button class="ghost-btn" type="button" data-act="skip">Пропустить</button>'
-      + '</div></header>'
-      + '<div class="curator__progress">' + progress + '</div>'
-      + '<h3 class="curator__title">Шаг ' + step + ' · ' + esc(meta.title) + '</h3>'
+    const nextLabel = step === total ? 'Создать проект' : 'Далее';
+
+    root.innerHTML = '<div class="curator-overlay__head">'
+      + '<div class="curator-overlay__headline">'
+      + '<span class="curator-overlay__title">🚀 Мастер старта</span>'
+      + '<span class="curator-overlay__step">' + step + '/' + total + '</span>'
+      + '</div>'
+      + '<button class="hdr-btn" type="button" data-act="close" aria-label="Закрыть Мастер старта">×</button>'
+      + '</div>'
+      + '<div class="curator-overlay__progress">' + progress + '</div>'
+      + '<div class="curator-overlay__body">'
+      + '<section class="curator">'
+      + '<h3 class="curator__title">' + esc(meta.title) + '</h3>'
       + '<p class="curator__hint">' + esc(meta.hint) + '</p>'
       + teacher
       + form
-      + '<div class="curator-row">'
+      + '</section>'
+      + '</div>'
+      + '<div class="curator-overlay__foot">'
       + '<button class="ghost-btn" type="button" data-act="prev"' + (step === 1 ? ' disabled' : '') + '>Назад</button>'
-      + '<button class="ghost-btn" type="button" data-act="next"' + (step === CURATOR_STEPS.length ? ' disabled' : '') + '>Дальше</button>'
-      + '</div></section>';
+      + '<button class="ghost-btn" type="button" data-act="skip">Пропустить</button>'
+      + '<button class="send-btn" type="button" data-act="next">' + esc(nextLabel) + '</button>'
+      + '</div>';
 
     if (step === 1) {
       const host = root.querySelector('#dfCuratorTemplates');
       if (host) {
-        if (eco && typeof renderTemplatePicker === 'function') {
-          renderTemplatePicker(host, eco, {
-            onNotice,
+        const economy = opts.eco;
+        if (economy) {
+          renderTemplatePicker(host, economy, {
+            onNotice: opts.onNotice,
             onApply: async (templateId) => {
               await onboarding.applyTemplate(templateId);
-              onNotice('Шаблон применён: ' + platformTemplate(templateId).label);
+              opts.onNotice('Шаблон применён: ' + platformTemplate(templateId).label, 'ok');
               draw();
             }
           });
         } else {
-          host.innerHTML = '<p class="panel__hint">Экономика ещё не загружена — шаблоны появятся после выбора активного шлюза.</p>';
+          host.innerHTML = '<p class="panel__hint">Экономика ещё не загружена — шаблоны появятся после сохранения шлюза.</p>';
         }
       }
     }
@@ -547,37 +579,62 @@ export function renderOnboarding(root, onboarding, options = {}) {
 
   if (!root.__dfCuratorBound) {
     root.__dfCuratorBound = true;
+
     root.addEventListener('change', (event) => {
       const target = event.target;
       const key = target && target.getAttribute ? target.getAttribute('data-draft') : null;
       if (!key) return;
       onboarding.setDraft({ [key]: target.value });
     });
+
     root.addEventListener('click', async (event) => {
       const target = event.target;
       if (!target || !target.closest) return;
+      const opts = getOptions();
+
       const dot = target.closest('[data-step]');
       if (dot) {
         onboarding.setStep(Number(dot.getAttribute('data-step')));
         draw();
         return;
       }
+
       const btn = target.closest('[data-act]');
       if (!btn) return;
       const act = btn.getAttribute('data-act');
       btn.disabled = true;
+
       try {
-        if (act === 'ping') await onboarding.testGateway();
-        else if (act === 'save-gateway') { await onboarding.saveGatewayStep(); onNotice('Шлюз сохранён', 'ok'); }
-        else if (act === 'check-repo') await onboarding.testRepo();
-        else if (act === 'init-memory') await onboarding.initMemory();
-        else if (act === 'create') { const done = await onboarding.finish(); onDone(done); }
-        else if (act === 'prev') onboarding.prev();
-        else if (act === 'next') onboarding.next();
-        else if (act === 'skip') { const s = onboarding.skip(); onDone({ skipped: true, gatewayId: s.gatewayId, projectId: s.projectId }); }
-        else if (act === 'collapse') { onboarding.collapse(true); onDone({ collapsed: true }); }
+        if (act === 'close') {
+          opts.onClose();
+          return;
+        }
+        if (act === 'ping') {
+          await onboarding.testGateway();
+        } else if (act === 'save-gateway') {
+          await onboarding.saveGatewayStep();
+          opts.onNotice('Шлюз сохранён', 'ok');
+        } else if (act === 'check-repo') {
+          await onboarding.testRepo();
+        } else if (act === 'init-memory') {
+          await onboarding.initMemory();
+        } else if (act === 'prev') {
+          onboarding.prev();
+        } else if (act === 'skip') {
+          const snap = onboarding.skip();
+          opts.onDone({ skipped: true, gatewayId: snap.gatewayId, projectId: snap.projectId });
+          return;
+        } else if (act === 'next') {
+          const state = onboarding.getState();
+          if (state.step >= CURATOR_STEPS.length) {
+            const done = await onboarding.finish();
+            opts.onDone(done);
+            return;
+          }
+          onboarding.next();
+        }
       } catch (error) {
-        onNotice(String((error && error.message) || error), 'error');
+        opts.onNotice(String((error && error.message) || error), 'error');
       } finally {
         btn.disabled = false;
         draw();
@@ -632,7 +689,7 @@ export function renderKeysView(root, deps = {}) {
           + '<button class="send-btn" type="button" data-act="save">Сохранить</button>'
           + '</div></article>';
       }).join('')
-      : '<div class="feed-note">Шлюзов пока нет. Нажми «Новый шлюз» или пройди Мастера старта — один ключ работает для всех проектов.</div>';
+      : '<div class="feed-note">Шлюзов пока нет. Нажми «Новый шлюз» или открой Мастер старта — один ключ работает для всех проектов.</div>';
 
     root.innerHTML = '<section class="keys-view">'
       + '<header class="keys-view__head"><h2>Ключи, модули и тарифы</h2>'
@@ -657,17 +714,14 @@ export function renderKeysView(root, deps = {}) {
           }
         });
       } else {
-        tplHost.innerHTML = '<div class="feed-note">Добавь и активируй шлюз — тогда появятся шаблоны площадок и блоки модулей.</div>';
+        tplHost.innerHTML = '<div class="feed-note">Добавь и активируй шлюз — тогда появятся шаблоны площадок.</div>';
       }
     }
 
     const ecoHost = root.querySelector('#dfKeysEconomy');
     if (ecoHost) {
-      if (economy) {
-        renderEconomy(ecoHost, economy, { onNotice, showTemplates: false });
-      } else {
-        ecoHost.innerHTML = '<div class="feed-note">Модули и тарифы станут доступны после создания шлюза.</div>';
-      }
+      if (economy) renderEconomy(ecoHost, economy, { onNotice, showTemplates: false });
+      else ecoHost.innerHTML = '<div class="feed-note">Модули и тарифы станут доступны после создания шлюза.</div>';
     }
   };
 
@@ -696,7 +750,9 @@ export function renderKeysView(root, deps = {}) {
       const id = card ? card.getAttribute('data-gw') : null;
       const fields = {};
       if (card) {
-        card.querySelectorAll('[data-field]').forEach((element) => { fields[element.getAttribute('data-field')] = element.value; });
+        card.querySelectorAll('[data-field]').forEach((element) => {
+          fields[element.getAttribute('data-field')] = element.value;
+        });
       }
       btn.disabled = true;
       try {
@@ -789,7 +845,7 @@ export function renderProjectsView(root, deps = {}) {
         + '<button class="ghost-btn" type="button" data-act="select">Открыть</button>'
         + '<button class="stop-btn" type="button" data-act="delete">Удалить</button>'
         + '</div></article>').join('')
-      : '<div class="feed-note">Проектов нет. Ключ уже сохранён — создай проект в два клика или запусти Мастера старта.</div>';
+      : '<div class="feed-note">Проектов нет. Ключ уже сохранён — создай проект в два клика или запусти Мастер старта.</div>';
 
     const gatewayOptions = state.gateways.map((gw) =>
       '<option value="' + esc(gw.id) + '"' + (gw.id === gatewayId ? ' selected' : '') + '>'
