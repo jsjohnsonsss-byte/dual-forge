@@ -1,13 +1,22 @@
 /**
  * DualForge AI — settings-ui.js
- * Пульт управления ИИ: ползунки и независимые тумблеры, живое отображение значений.
- * Экспорт/импорт базы по выбору пути через системный диалог + AES-GCM.
+ * «Пульт тонких настроек ИИ» с отдельными профилями для каждого чата:
+ * Теоретик, Техник, Прямой режим. Ползунки + независимые тумблеры.
+ * Экспорт/импорт базы по выбору пути и AES-GCM шифрование паролем.
  */
 
 import { exportAll, importAll, getGateway, saveGateway, now } from './db.js';
 import { PULT_DEFAULTS, isReasoningModel } from './ai.js';
 
 export const SETTINGS_FIELD = 'ui';
+
+export const CHANNEL_KEYS = Object.freeze(['theorist', 'technician', 'direct']);
+
+export const CHANNEL_LABELS = Object.freeze({
+  theorist: 'Теоретик',
+  technician: 'Техник',
+  direct: 'Прямой режим'
+});
 
 export const ENCRYPTION = Object.freeze({
   format: 'dualforge-enc',
@@ -20,15 +29,36 @@ export const ENCRYPTION = Object.freeze({
 });
 
 export const SLIDERS = Object.freeze([
-  { key: 'temperature', label: 'Точность / Креативность (Temperature)', min: 0, max: 1, step: 0.1, format: (value) => Number(value).toFixed(1) },
-  { key: 'maxTokens', label: 'Лимит длины ответа (Max Tokens)', min: 2048, max: 32768, step: 2048, format: (value) => String(Math.round(Number(value))) },
-  { key: 'windowSize', label: 'Глубина памяти чата (Хвост истории)', min: 0, max: 10, step: 1, format: (value) => Math.round(Number(value)) + ' сообщ.' }
+  {
+    key: 'temperature',
+    label: 'Точность / Креативность (Temperature)',
+    min: 0,
+    max: 1,
+    step: 0.1,
+    format: (value) => Number(value).toFixed(1)
+  },
+  {
+    key: 'maxTokens',
+    label: 'Лимит длины ответа (Max Tokens)',
+    min: 2048,
+    max: 32768,
+    step: 2048,
+    format: (value) => String(Math.round(Number(value)))
+  },
+  {
+    key: 'windowSize',
+    label: 'Глубина памяти чата (Хвост истории)',
+    min: 0,
+    max: 10,
+    step: 1,
+    format: (value) => Math.round(Number(value)) + ' сообщ.'
+  }
 ]);
 
 export const TOGGLES = Object.freeze([
   { key: 'memoryInDirect', label: 'Память в Прямом режиме', hint: 'Подтягивать ARCHITECTURE.md и DEVLOG.md даже 1-в-1. Выключено — работа вслепую как на сайте.' },
-  { key: 'sendTemperature', label: 'Передавать Temperature в API', hint: 'Для reasoning-моделей поле всё равно вырезается, чтобы не получить 400.' },
-  { key: 'showReasoning', label: 'Показывать мысли модели', hint: 'Выводит reasoning_content отдельным спойлером.' },
+  { key: 'sendTemperature', label: 'Передавать Temperature в API', hint: 'Для reasoning-моделей поле вырезается автоматически, чтобы не получить 400.' },
+  { key: 'showReasoning', label: 'Показывать мысли модели', hint: 'Выводит reasoning_content отдельным спойлером. Если content пуст, текст всё равно станет ответом.' },
   { key: 'diffGuard', label: 'Мягкий контроль сокращения кода', hint: 'Спрашивает подтверждение, если файл потерял больше половины строк.' },
   { key: 'moduleSizeHint', label: 'Контроль размера модулей', hint: 'Подсказка при превышении 450 строк — модульность держится сама.' },
   { key: 'autoArchTree', label: 'Авто-обновление дерева файлов', hint: 'ARCHITECTURE.md получает свежий список файлов перед коммитом.' },
@@ -57,24 +87,37 @@ function clampToSlider(slider, value) {
   return Math.min(slider.max, Math.max(slider.min, Number(stepped.toFixed(6))));
 }
 
-export function normalizeSettings(raw) {
+export function normalizeChannelSettings(raw) {
   const src = raw && typeof raw === 'object' ? raw : {};
+  const channel = { updatedAt: Number(src.updatedAt) || 0 };
+  for (const slider of SLIDERS) {
+    const fallback = SETTINGS_DEFAULTS[slider.key];
+    channel[slider.key] = clampToSlider(slider, src[slider.key] !== undefined ? src[slider.key] : fallback);
+  }
   const toggles = {};
   for (const item of TOGGLES) {
     toggles[item.key] = src.toggles && src.toggles[item.key] !== undefined
       ? Boolean(src.toggles[item.key])
       : SETTINGS_DEFAULTS.toggles[item.key];
   }
-  const out = { toggles, updatedAt: Number(src.updatedAt) || 0 };
-  for (const slider of SLIDERS) {
-    const fallback = SETTINGS_DEFAULTS[slider.key];
-    out[slider.key] = clampToSlider(slider, src[slider.key] !== undefined ? src[slider.key] : fallback);
-  }
-  return out;
+  channel.toggles = toggles;
+  return channel;
 }
 
-export function buildRequestOverrides(settings, model = '') {
-  const cfg = normalizeSettings(settings);
+export function normalizeSettings(raw) {
+  const src = raw && typeof raw === 'object' ? raw : {};
+  const hasChannels = src.channels && typeof src.channels === 'object';
+  const channels = {};
+  for (const key of CHANNEL_KEYS) {
+    const source = hasChannels ? src.channels[key] : src;
+    channels[key] = normalizeChannelSettings(source);
+  }
+  const active = CHANNEL_KEYS.includes(src.active) ? src.active : 'technician';
+  return { channels, active, updatedAt: Number(src.updatedAt) || 0 };
+}
+
+export function buildRequestOverrides(channelSettings, model = '') {
+  const cfg = normalizeChannelSettings(channelSettings);
   const reasoning = isReasoningModel(model);
   const pult = {
     ...PULT_DEFAULTS,
@@ -103,9 +146,9 @@ export function sanitizeRequestBody(body, overrides = {}) {
   return next;
 }
 
-export function applySettingsToAi(ai, settings, model = '') {
+export function applySettingsToAi(ai, channelSettings, model = '') {
   if (!ai || typeof ai.configure !== 'function') return null;
-  const overrides = buildRequestOverrides(settings, model);
+  const overrides = buildRequestOverrides(channelSettings, model);
   ai.configure({ pult: overrides.pult });
   if (ai.state) {
     ai.state.dropTemperature = overrides.dropTemperature;
@@ -117,15 +160,31 @@ export function applySettingsToAi(ai, settings, model = '') {
 
 export function createSettingsController(deps = {}) {
   const { gatewayId = null, onEvent = () => {} } = deps;
-  const state = { gatewayId, settings: normalizeSettings(null), dirty: false, savedAt: 0 };
+  const state = {
+    gatewayId,
+    settings: normalizeSettings(null),
+    dirty: false,
+    savedAt: 0
+  };
+
+  function channelOf(key) {
+    return CHANNEL_KEYS.includes(key) ? key : state.settings.active;
+  }
 
   function getState() {
+    const active = state.settings.active;
     return {
       gatewayId: state.gatewayId,
       settings: state.settings,
+      channel: active,
+      active: state.settings.channels[active],
+      channels: CHANNEL_KEYS.map((key) => ({
+        key,
+        label: CHANNEL_LABELS[key],
+        settings: state.settings.channels[key]
+      })),
       dirty: state.dirty,
-      savedAt: state.savedAt,
-      overridesFor: (model = '') => buildRequestOverrides(state.settings, model)
+      savedAt: state.savedAt
     };
   }
 
@@ -139,14 +198,7 @@ export function createSettingsController(deps = {}) {
     return getState();
   }
 
-  async function save(patch = null) {
-    if (patch) {
-      state.settings = normalizeSettings({
-        ...state.settings,
-        ...patch,
-        toggles: { ...state.settings.toggles, ...((patch && patch.toggles) || {}) }
-      });
-    }
+  async function save() {
     if (!state.gatewayId) return getState();
     state.settings.updatedAt = now();
     await saveGateway({ id: state.gatewayId, [SETTINGS_FIELD]: state.settings });
@@ -156,28 +208,47 @@ export function createSettingsController(deps = {}) {
     return getState();
   }
 
-  function setSlider(key, value) {
-    const slider = SLIDERS.find((item) => item.key === key);
-    if (!slider) throw new Error('settings: неизвестный ползунок ' + key);
-    state.settings[key] = clampToSlider(slider, value);
-    state.dirty = true;
-    emit('settings:slider', { note: key });
-    return state.settings[key];
+  function setChannel(key) {
+    const channel = channelOf(key);
+    state.settings.active = channel;
+    emit('settings:channel', { note: channel });
+    return channel;
   }
 
-  function toggle(key, on) {
-    if (!TOGGLES.some((item) => item.key === key)) throw new Error('settings: неизвестный тумблер ' + key);
-    state.settings.toggles[key] = Boolean(on);
+  function setSlider(keyName, value, channelKey = null) {
+    const slider = SLIDERS.find((item) => item.key === keyName);
+    if (!slider) throw new Error('settings: неизвестный ползунок ' + keyName);
+    const channel = channelOf(channelKey || state.settings.active);
+    state.settings.channels[channel][keyName] = clampToSlider(slider, value);
+    state.settings.channels[channel].updatedAt = now();
     state.dirty = true;
-    emit('settings:toggle', { note: key });
-    return state.settings.toggles[key];
+    emit('settings:slider', { note: channel + ':' + keyName });
+    return state.settings.channels[channel][keyName];
   }
 
-  function resetToggles() {
-    state.settings.toggles = { ...SETTINGS_DEFAULTS.toggles };
+  function toggle(keyName, on, channelKey = null) {
+    if (!TOGGLES.some((item) => item.key === keyName)) {
+      throw new Error('settings: неизвестный тумблер ' + keyName);
+    }
+    const channel = channelOf(channelKey || state.settings.active);
+    state.settings.channels[channel].toggles[keyName] = Boolean(on);
+    state.settings.channels[channel].updatedAt = now();
     state.dirty = true;
-    emit('settings:reset');
-    return state.settings.toggles;
+    emit('settings:toggle', { note: channel + ':' + keyName });
+    return state.settings.channels[channel].toggles[keyName];
+  }
+
+  function resetToggles(channelKey = null) {
+    const channel = channelOf(channelKey || state.settings.active);
+    state.settings.channels[channel].toggles = { ...SETTINGS_DEFAULTS.toggles };
+    state.dirty = true;
+    emit('settings:reset', { note: channel });
+    return state.settings.channels[channel].toggles;
+  }
+
+  function overridesFor(model = '', channelKey = null) {
+    const channel = channelOf(channelKey || state.settings.active);
+    return buildRequestOverrides(state.settings.channels[channel], model);
   }
 
   return {
@@ -185,12 +256,16 @@ export function createSettingsController(deps = {}) {
     getState,
     load,
     save,
+    setChannel,
     setSlider,
     toggle,
     resetToggles,
-    overridesFor: (model = '') => buildRequestOverrides(state.settings, model)
+    overridesFor,
+    channelSettings: (key) => state.settings.channels[channelOf(key)]
   };
 }
+
+/* ---------- ШИФРОВАНИЕ И ОБМЕН ---------- */
 
 function bytesToBase64(bytes) {
   let binary = '';
@@ -208,7 +283,13 @@ function base64ToBytes(value) {
 }
 
 async function deriveKey(password, salt, usage) {
-  const material = await crypto.subtle.importKey('raw', new TextEncoder().encode(String(password)), 'PBKDF2', false, ['deriveKey']);
+  const material = await crypto.subtle.importKey(
+    'raw',
+    new TextEncoder().encode(String(password)),
+    'PBKDF2',
+    false,
+    ['deriveKey']
+  );
   return crypto.subtle.deriveKey(
     { name: 'PBKDF2', salt, iterations: ENCRYPTION.iterations, hash: 'SHA-256' },
     material,
@@ -355,120 +436,164 @@ export async function importDatabase(options = {}) {
   return { encrypted, merge, written };
 }
 
+/* ---------- РЕНДЕР ПУЛЬТА ---------- */
+
+const esc = (value) => String(value == null ? '' : value)
+  .replace(/[&<>"]/g, (ch) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[ch]));
+
 export function renderPult(root, controller, options = {}) {
   if (!root) throw new Error('renderPult: нужен корневой элемент');
-  const { onNotice = () => {} } = options;
-  const esc = (value) => String(value == null ? '' : value)
-    .replace(/[&<>"]/g, (ch) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[ch]));
+  const { onNotice = () => {}, compact = false } = options;
 
   const draw = () => {
-    const s = controller.getState();
-    const settings = s.settings;
+    const shell = controller.getState();
+    const activeKey = shell.channel;
+    const active = shell.active;
 
-    const sliderRows = SLIDERS.map((slider) => {
-      const value = settings[slider.key];
+    const tabs = CHANNEL_KEYS.map((key) => {
+      const on = key === activeKey;
+      return '<button class="pult-tab' + (on ? ' is-active' : '') + '" type="button" data-pult-channel="' + key + '">'
+        + esc(CHANNEL_LABELS[key]) + '</button>';
+    }).join('');
+
+    const sliders = SLIDERS.map((slider) => {
+      const value = active[slider.key];
       const percent = ((value - slider.min) / (slider.max - slider.min)) * 100;
       return '<div class="pult-row">'
-        + '<div class="pult-row__head"><span class="pult-row__label">' + esc(slider.label) + '</span>'
-        + '<span class="pult-row__value" data-out="' + slider.key + '">' + esc(slider.format(value)) + '</span></div>'
+        + '<div class="pult-row__head">'
+        + '<span class="pult-row__label">' + esc(slider.label) + '</span>'
+        + '<span class="pult-row__value" data-pult-out="' + slider.key + '">' + esc(slider.format(value)) + '</span>'
+        + '</div>'
         + '<input class="pult-slider" type="range" min="' + slider.min + '" max="' + slider.max + '" step="' + slider.step
-        + '" value="' + esc(value) + '" data-slider="' + slider.key + '" style="--fill:' + percent + '%">'
+        + '" value="' + esc(value) + '" data-pult-slider="' + slider.key + '" style="--fill:' + percent + '%">'
         + '</div>';
     }).join('');
 
-    const toggleRows = TOGGLES.map((item) => {
-      const on = Boolean(settings.toggles[item.key]);
-      return '<div class="pult-toggle" data-toggle-row="' + item.key + '">'
-        + '<div class="pult-toggle__text"><span class="pult-toggle__label">' + esc(item.label) + '</span>'
-        + '<span class="pult-toggle__hint">' + esc(item.hint) + '</span></div>'
-        + '<button class="mode-toggle" type="button" role="switch" aria-checked="' + on + '" data-toggle="' + item.key + '">'
+    const toggles = TOGGLES.map((item) => {
+      const on = Boolean(active.toggles[item.key]);
+      return '<div class="pult-toggle" data-pult-row="' + item.key + '">'
+        + '<div class="pult-toggle__text">'
+        + '<span class="pult-toggle__label">' + esc(item.label) + '</span>'
+        + '<span class="pult-toggle__hint">' + esc(item.hint) + '</span>'
+        + '</div>'
+        + '<button class="mode-toggle" type="button" role="switch" aria-checked="' + on + '" data-pult-toggle="' + item.key + '">'
         + '<span class="mode-toggle__track' + (on ? ' is-on' : '') + '"><span class="mode-toggle__knob"></span></span>'
         + '<span class="pult-toggle__state">' + (on ? 'ON' : 'OFF') + '</span>'
         + '</button></div>';
     }).join('');
 
-    root.innerHTML = '<section class="pult">'
-      + '<header class="pult__head"><h2>Пульт управления ИИ</h2>'
-      + '<span class="pult__badge">' + (s.dirty ? 'есть несохранённое' : 'сохранено') + '</span></header>'
-      + sliderRows
-      + '<div class="pult__toggles">' + toggleRows + '</div>'
-      + '<div class="pult__row">'
-      + '<button class="ghost-btn" type="button" data-act="defaults">Вернуть тумблеры к умолчаниям</button>'
-      + '<button class="send-btn" type="button" data-act="save">Сохранить пульт</button>'
-      + '</div>'
-      + '<div class="pult__backup">'
+    const backup = compact ? '' : '<div class="pult__backup">'
       + '<label for="pultPassword">Пароль шифрования (необязательно)</label>'
       + '<input id="pultPassword" type="password" autocomplete="new-password" placeholder="AES-GCM, PBKDF2">'
       + '<div class="pult__row">'
-      + '<button class="ghost-btn" type="button" data-act="export">Экспорт базы по пути</button>'
-      + '<button class="ghost-btn" type="button" data-act="import">Импорт базы из файла</button>'
-      + '</div></div>'
+      + '<button class="ghost-btn" type="button" data-pult-act="export">Экспорт базы по пути</button>'
+      + '<button class="ghost-btn" type="button" data-pult-act="import">Импорт базы из файла</button>'
+      + '</div></div>';
+
+    root.innerHTML = '<section class="pult-section">'
+      + '<div class="pult-section__head">'
+      + '<h3 class="pult-section__title">🎛 Пульт тонких настроек ИИ</h3>'
+      + '<span class="pult__badge">' + (shell.dirty ? 'есть несохранённое' : 'сохранено') + '</span>'
+      + '</div>'
+      + '<p class="panel__hint">Настройки применяются отдельно к выбранному чату. Техник берёт свои, Теоретик свои, Прямой режим свои.</p>'
+      + '<div class="pult-tabs">' + tabs + '</div>'
+      + sliders
+      + '<div class="pult__toggles">' + toggles + '</div>'
+      + '<div class="pult__row">'
+      + '<button class="ghost-btn" type="button" data-pult-act="defaults">Вернуть тумблеры к умолчаниям</button>'
+      + '<button class="send-btn" type="button" data-pult-act="save">Сохранить пульт</button>'
+      + '</div>'
+      + backup
       + '</section>';
   };
 
-  root.addEventListener('input', (event) => {
-    const target = event.target;
-    if (!target || !target.closest) return;
-    const slider = target.closest('[data-slider]');
-    if (!slider) return;
-    const key = slider.getAttribute('data-slider');
-    const value = controller.setSlider(key, Number(slider.value));
-    const meta = SLIDERS.find((item) => item.key === key);
-    const out = root.querySelector('[data-out="' + key + '"]');
-    if (out && meta) out.textContent = meta.format(value);
-    const percent = meta ? ((value - meta.min) / (meta.max - meta.min)) * 100 : 0;
-    slider.style.setProperty('--fill', percent + '%');
-  });
+  if (!root.__dfPultBound) {
+    root.__dfPultBound = true;
 
-  root.addEventListener('change', async (event) => {
-    if (event.target && event.target.closest && event.target.closest('[data-slider]')) {
-      await controller.save();
-      draw();
-    }
-  });
+    root.addEventListener('input', (event) => {
+      const target = event.target;
+      if (!target || !target.closest) return;
+      const slider = target.closest('[data-pult-slider]');
+      if (!slider) return;
+      const key = slider.getAttribute('data-pult-slider');
+      const value = controller.setSlider(key, Number(slider.value));
+      const meta = SLIDERS.find((item) => item.key === key);
+      const out = root.querySelector('[data-pult-out="' + key + '"]');
+      if (out && meta) out.textContent = meta.format(value);
+      const percent = meta ? ((value - meta.min) / (meta.max - meta.min)) * 100 : 0;
+      slider.style.setProperty('--fill', percent + '%');
+    });
 
-  root.addEventListener('click', async (event) => {
-    const target = event.target;
-    if (!target || !target.closest) return;
-    const toggleBtn = target.closest('[data-toggle]');
-    if (toggleBtn) {
-      const key = toggleBtn.getAttribute('data-toggle');
-      const current = controller.getState().settings.toggles[key];
-      controller.toggle(key, !current);
-      await controller.save();
-      draw();
-      return;
-    }
-    const btn = target.closest('[data-act]');
-    if (!btn) return;
-    const act = btn.getAttribute('data-act');
-    const passwordInput = root.querySelector('#pultPassword');
-    const password = passwordInput ? passwordInput.value : '';
-    btn.disabled = true;
-    try {
-      if (act === 'save') {
-        await controller.save();
-        onNotice('Пульт сохранён');
-        draw();
-      } else if (act === 'defaults') {
-        controller.resetToggles();
-        await controller.save();
-        onNotice('Тумблеры вернулись к умолчаниям');
-        draw();
-      } else if (act === 'export') {
-        const result = await exportDatabase({ password, onNotice });
-        onNotice(result.saved ? 'Экспорт: ' + (result.path || result.via) : 'Экспорт отменён');
-      } else if (act === 'import') {
-        const picked = await pickBackupFile();
-        const result = await importDatabase({ text: picked.text, password, merge: true });
-        onNotice('Импорт: ' + picked.name + ' · ' + JSON.stringify(result.written));
+    root.addEventListener('change', async (event) => {
+      if (event.target && event.target.closest && event.target.closest('[data-pult-slider]')) {
+        try {
+          await controller.save();
+          draw();
+        } catch (error) {
+          onNotice(String((error && error.message) || error), 'error');
+        }
       }
-    } catch (error) {
-      onNotice(String((error && error.message) || error), 'error');
-    } finally {
-      btn.disabled = false;
-    }
-  });
+    });
+
+    root.addEventListener('click', async (event) => {
+      const target = event.target;
+      if (!target || !target.closest) return;
+
+      const channelBtn = target.closest('[data-pult-channel]');
+      if (channelBtn) {
+        controller.setChannel(channelBtn.getAttribute('data-pult-channel'));
+        draw();
+        return;
+      }
+
+      const toggleBtn = target.closest('[data-pult-toggle]');
+      if (toggleBtn) {
+        const key = toggleBtn.getAttribute('data-pult-toggle');
+        const current = controller.getState().active.toggles[key];
+        toggleBtn.disabled = true;
+        try {
+          controller.toggle(key, !current);
+          await controller.save();
+          draw();
+        } catch (error) {
+          onNotice(String((error && error.message) || error), 'error');
+        } finally {
+          toggleBtn.disabled = false;
+        }
+        return;
+      }
+
+      const actionBtn = target.closest('[data-pult-act]');
+      if (!actionBtn) return;
+      const act = actionBtn.getAttribute('data-pult-act');
+      const passwordInput = root.querySelector('#pultPassword');
+      const password = passwordInput ? passwordInput.value : '';
+      actionBtn.disabled = true;
+      try {
+        if (act === 'save') {
+          await controller.save();
+          onNotice('Пульт сохранён для «' + CHANNEL_LABELS[controller.getState().channel] + '»', 'ok');
+          draw();
+        } else if (act === 'defaults') {
+          controller.resetToggles();
+          await controller.save();
+          onNotice('Тумблеры вернулись к умолчаниям', 'ok');
+          draw();
+        } else if (act === 'export') {
+          const result = await exportDatabase({ password, onNotice });
+          onNotice(result.saved ? 'Экспорт: ' + (result.path || result.via) : 'Экспорт отменён');
+        } else if (act === 'import') {
+          const picked = await pickBackupFile();
+          const result = await importDatabase({ text: picked.text, password, merge: true });
+          onNotice('Импорт: ' + picked.name + ' · ' + JSON.stringify(result.written));
+        }
+      } catch (error) {
+        onNotice(String((error && error.message) || error), 'error');
+      } finally {
+        actionBtn.disabled = false;
+      }
+    });
+  }
 
   draw();
   return { redraw: draw, controller };
