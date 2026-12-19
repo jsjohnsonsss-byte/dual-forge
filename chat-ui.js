@@ -1,16 +1,19 @@
 /**
  * DualForge AI — chat-ui.js
- * 4 независимых направления (Теоретик, Техник, Прямой режим, Доктор), у каждого свои ветки чатов.
- * «+ Новый чат»: чистый лист по .md памяти или с переносом выжимки. Раздельный учёт токенов и ₽.
- * Живой индикатор этапов с таймером, надёжное копирование для Android WebView, передача ТЗ в поле ввода.
+ * Липкая панель управления чатом и памятью, плавающие кнопки ↑/↓,
+ * статус-бар с таймером прямо над полем ввода, мини-лог сводки ответа Техника,
+ * предпросмотр коммита строго внутри чата Техника.
  */
 
 import {
   now, uid, getGateway, saveGateway, getProject, listSessions, createSession,
-  getSession, appendMessage, patchSession, deleteSession, pushSnapshot, getSnapshot
+  getSession, appendMessage, patchSession, pushSnapshot, getSnapshot
 } from './db.js';
 import { createAi, slimHistory, stripCodeForHistory, pickContextFiles, TZ_MARKER } from './ai.js';
-import { parseResponse, evaluateFiles, extractRequirements, formatGuardReport, normalizePath } from './parser.js';
+import {
+  parseResponse, evaluateFiles, extractRequirements, formatGuardReport,
+  normalizePath, filesSummary, countLines
+} from './parser.js';
 
 export const CHANNELS = Object.freeze(['theorist', 'technician', 'direct', 'doctor']);
 
@@ -27,9 +30,13 @@ export const CHAT_DEFAULTS = Object.freeze({
   guard: { targetMin: 150, targetMax: 450, warnMax: 650, minKeepRatio: 0.55, minLinesForReduction: 80 }
 });
 
-export const PROGRESS_STAGES = Object.freeze(['Читаю карту проекта', 'Запрашиваю модель', 'Разбираю ответ']);
+export const PROGRESS_STAGES = Object.freeze({
+  memory: 'Читаю карту проекта',
+  generate: 'Генерация ответа',
+  parse: 'Разбор файлов'
+});
 
-const approxTokens = (text) => Math.ceil(String(text || '').length / 3.3);
+const APPROX = (text) => Math.ceil(String(text || '').length / 3.3);
 
 const escapeHtml = (value) => String(value == null ? '' : value)
   .replace(/[&<>"]/g, (ch) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[ch]));
@@ -123,7 +130,7 @@ export async function copyText(text) {
       await navigator.clipboard.writeText(value);
       return true;
     }
-  } catch (_) { /* Android WebView часто отказывает без user gesture */ }
+  } catch (_) { /* Android WebView часто отказывает */ }
   try {
     if (typeof document === 'undefined') return false;
     const area = document.createElement('textarea');
@@ -142,11 +149,7 @@ export async function copyText(text) {
   }
 }
 
-function extractCommitLine(text) {
-  const lines = String(text || '').split('\n').map((line) => line.trim()).filter(Boolean);
-  const first = lines.find((line) => !/^(===|```|~~~|\/\/|#)/.test(line));
-  return first ? first.slice(0, 72) : '';
-}
+/* ---------- ЧАТ-КОНТРОЛЛЕР ---------- */
 
 export function createChat(deps = {}) {
   const {
@@ -179,7 +182,9 @@ export function createChat(deps = {}) {
 
   function chatStats(channel = state.room) {
     const session = state.sessions[channel];
-    const tokens = session && session.tokens ? (Number(session.tokens.in) || 0) + (Number(session.tokens.out) || 0) : 0;
+    const tokens = session && session.tokens
+      ? (Number(session.tokens.in) || 0) + (Number(session.tokens.out) || 0)
+      : 0;
     return {
       chatTokens: tokens,
       chatRub: session ? Number(session.cost) || 0 : 0,
@@ -218,14 +223,14 @@ export function createChat(deps = {}) {
         channel,
         label: CHANNEL_META[channel].label,
         count: state.messages[channel] ? state.messages[channel].length : 0,
-        sessionId: state.sessions[channel] ? state.sessions[channel].id : null,
-        branches: state.branches[channel] ? state.branches[channel].length : 0
+        sessionId: state.sessions[channel] ? state.sessions[channel].id : null
       })),
       branches: (state.branches[state.room] || []).map((branch) => ({
         id: branch.id,
         title: branch.title || CHANNEL_META[state.room].title,
         mode: branch.mode || 'main',
-        updatedAt: branch.updatedAt || 0
+        updatedAt: branch.updatedAt || 0,
+        messages: Array.isArray(branch.messages) ? branch.messages.length : 0
       })),
       activeBranchId: currentSession() ? currentSession().id : null,
       routes: state.routes,
@@ -247,9 +252,15 @@ export function createChat(deps = {}) {
   }
 
   function setProgress(active, stage = '') {
-    state.progress = active
-      ? { active: true, stage, startedAt: state.progress.active && state.progress.startedAt ? state.progress.startedAt : Date.now() }
-      : { active: false, stage: '', startedAt: 0 };
+    if (active) {
+      state.progress = {
+        active: true,
+        stage,
+        startedAt: state.progress.active && state.progress.startedAt ? state.progress.startedAt : Date.now()
+      };
+    } else {
+      state.progress = { active: false, stage: '', startedAt: 0 };
+    }
     emit('chat:progress');
   }
 
@@ -338,9 +349,7 @@ export function createChat(deps = {}) {
   }
 
   async function summarizeBranch(channel, session) {
-    const messages = session && Array.isArray(session.messages)
-      ? session.messages
-      : (state.messages[channel] || []);
+    const messages = session && Array.isArray(session.messages) ? session.messages : (state.messages[channel] || []);
     if (!messages.length) return '';
 
     const route = resolveChannelRoute(state.gateway, channel);
@@ -434,7 +443,8 @@ export function createChat(deps = {}) {
     if (carry && options.writeDevlog && gh) {
       try {
         const current = await gh.getFile('DEVLOG.md');
-        const body = (current ? current.content : '# DEVLOG.md\n') + '\n\n## Выжимка ' + new Date().toLocaleString('ru-RU') + '\n\n' + carry + '\n';
+        const body = (current ? current.content : '# DEVLOG.md\n')
+          + '\n\n## Выжимка ' + new Date().toLocaleString('ru-RU') + '\n\n' + carry + '\n';
         await gh.commitEntries([{ path: 'DEVLOG.md', content: body }], 'DualForge: выжимка чата в DEVLOG');
       } catch (_) { /* журнал не критичен */ }
     }
@@ -471,7 +481,13 @@ export function createChat(deps = {}) {
   async function appendExternal(channel, role, content, meta = {}) {
     const ch = CHANNELS.includes(channel) ? channel : 'doctor';
     const session = await ensureSession(ch);
-    const record = { id: uid('msg'), role: role === 'user' ? 'user' : 'assistant', content: String(content || ''), at: now(), meta: { channel: ch, ...meta } };
+    const record = {
+      id: uid('msg'),
+      role: role === 'user' ? 'user' : 'assistant',
+      content: String(content || ''),
+      at: now(),
+      meta: { channel: ch, ...meta }
+    };
     await appendMessage(session.id, { role: record.role, content: record.content, meta: record.meta });
     state.messages[ch].push(record);
     emit('chat:external', { note: ch });
@@ -492,7 +508,10 @@ export function createChat(deps = {}) {
     const overrides = overridesFor(route.model);
     const attachments = state.attachments.slice();
     const userRecord = {
-      id: uid('msg'), role: 'user', content: prompt, at: now(),
+      id: uid('msg'),
+      role: 'user',
+      content: prompt,
+      at: now(),
       meta: { channel, attachments: attachments.map((file) => file.path) }
     };
     await appendMessage(session.id, { role: 'user', content: prompt, meta: userRecord.meta });
@@ -503,7 +522,7 @@ export function createChat(deps = {}) {
     state.lastError = null;
     state.guard = null;
     state.preview = [];
-    setProgress(true, PROGRESS_STAGES[0]);
+    setProgress(true, PROGRESS_STAGES.memory);
     emit('chat:started', { channel });
 
     try {
@@ -539,7 +558,7 @@ export function createChat(deps = {}) {
       }
 
       const forecast = economy && typeof economy.forecast === 'function'
-        ? economy.forecast({ tariffId: state.tariff, tokensIn: approxTokens(finalPrompt) + 900, tokensOut: 700 })
+        ? economy.forecast({ tariffId: state.tariff, tokensIn: APPROX(finalPrompt) + 900, tokensOut: 700 })
         : null;
       emit('chat:forecast', { forecast });
 
@@ -559,7 +578,7 @@ export function createChat(deps = {}) {
         { maxChars: CHAT_DEFAULTS.historyChars }
       );
 
-      setProgress(true, PROGRESS_STAGES[1]);
+      setProgress(true, PROGRESS_STAGES.generate);
       const answer = await client.chat({
         role: channel === 'theorist' ? 'theorist' : 'technician',
         directMode: channel === 'direct',
@@ -572,8 +591,9 @@ export function createChat(deps = {}) {
         maxTokens: overrides ? overrides.pult.maxTokens : null
       });
 
-      setProgress(true, PROGRESS_STAGES[2]);
+      setProgress(true, PROGRESS_STAGES.parse);
       const parsed = parseResponse(answer.text);
+      const summary = filesSummary(parsed.files);
       let guard = null;
       if (channel === 'technician' && parsed.files.length) {
         guard = evaluateFiles(parsed.files, contextFiles, CHAT_DEFAULTS.guard);
@@ -590,8 +610,11 @@ export function createChat(deps = {}) {
           usage: answer.usage,
           costRub: answer.costRub,
           reasoning: answer.reasoning || '',
+          reasoningChars: (answer.reasoning || '').length,
           recovered: Boolean(answer.recovered),
           files: parsed.files.map((file) => file.path),
+          fileCount: summary.count,
+          totalLines: summary.lines,
           guard: guard ? { status: guard.status, reduction: guard.reduction, issues: guard.issues } : null,
           hasRequirements: Boolean(parsed.requirements)
         }
@@ -599,8 +622,8 @@ export function createChat(deps = {}) {
       await appendMessage(session.id, { role: 'assistant', content: answer.text, meta: assistantRecord.meta });
       state.messages[channel].push(assistantRecord);
       state.parsed = parsed;
-      state.preview = parsed.files;
-      state.guard = guard;
+      state.preview = channel === 'technician' ? parsed.files : [];
+      state.guard = channel === 'technician' ? guard : null;
       state.lastCost = Number(answer.costRub) || 0;
 
       const usage = answer.usage || {};
@@ -623,12 +646,13 @@ export function createChat(deps = {}) {
         }).catch(() => null);
       }
 
-      emit('chat:answer', { note: parsed.commitMessage || extractCommitLine(answer.text) });
+      emit('chat:answer', { note: parsed.commitMessage || '' });
       return {
         ok: true,
         channel,
         text: answer.text,
         files: parsed.files,
+        fileNames: summary.names,
         guard,
         requirements: parsed.requirements,
         costRub: answer.costRub,
@@ -820,17 +844,64 @@ export function createChat(deps = {}) {
   };
 }
 
-/* ---------- РЕНДЕР ---------- */
+/* ---------- СТАТУС-БАР НАД ВВОДОМ ---------- */
+
+export function renderChatStatus(host, chat) {
+  if (!host) return () => {};
+  host.hidden = false;
+
+  const stopTicker = () => {
+    if (host.__dfTicker) {
+      clearInterval(host.__dfTicker);
+      host.__dfTicker = null;
+    }
+  };
+
+  const draw = () => {
+    const state = chat && typeof chat.getState === 'function' ? chat.getState() : null;
+    if (!state || !state.progress || !state.progress.active) {
+      stopTicker();
+      host.innerHTML = '';
+      host.classList.remove('chat-status--active');
+      return;
+    }
+    host.classList.add('chat-status--active');
+    const stage = state.progress.stage || PROGRESS_STAGES.generate;
+    host.innerHTML = '<div class="chat-status__row">'
+      + '<span class="chat-status__spin" aria-hidden="true"></span>'
+      + '<span class="chat-status__stage">⏳ ' + escapeHtml(stage) + '…</span>'
+      + '<span class="chat-status__sec" data-df-status-sec>0с</span>'
+      + '</div>';
+
+    const startedAt = state.progress.startedAt || Date.now();
+    stopTicker();
+    const tick = () => {
+      const node = host.querySelector('[data-df-status-sec]');
+      if (!node) { stopTicker(); return; }
+      node.textContent = Math.max(0, Math.floor((Date.now() - startedAt) / 1000)) + 'с';
+    };
+    tick();
+    host.__dfTicker = setInterval(tick, 250);
+  };
+
+  draw();
+  return draw;
+}
+
+/* ---------- РЕНДЕР ЧАТА ---------- */
 
 export function renderChat(root, chat, options = {}) {
   if (!root) throw new Error('renderChat: нужен корневой элемент');
-  const { ui = null, onNotice = () => {}, onPasteToComposer = null } = options;
+  const { ui = null, onNotice = () => {}, onPasteToComposer = null, onOpenMemory = null, statusHost = null } = options;
   const dialogs = ui || (typeof window !== 'undefined' ? window.DFUI : null);
 
   if (root.__dfProgressTimer) {
     clearInterval(root.__dfProgressTimer);
     root.__dfProgressTimer = null;
   }
+
+  const numerate = (value) => numFmt(value, 0);
+  const money = (value) => numFmt(value, 2) + ' ₽';
 
   const draw = () => {
     const shell = chat.getState();
@@ -844,20 +915,26 @@ export function renderChat(root, chat, options = {}) {
         const title = branch.title || meta.title;
         const mark = branch.mode === 'summary' ? ' · выжимка' : (branch.mode === 'clean' ? ' · чистый' : '');
         return '<option value="' + escapeHtml(branch.id) + '"' + (branch.id === shell.activeBranchId ? ' selected' : '') + '>'
-          + escapeHtml(title) + escapeHtml(mark) + ' (' + numerate(branch.messages || 0) + ' сообщ.)</option>';
+          + escapeHtml(title) + escapeHtml(mark) + ' (' + numerate(branch.messages || 0) + ')</option>';
       }).join('')
       : '<option value="">веток пока нет</option>';
 
-    const toolbar = '<div data-df-toolbar style="display:flex;flex-direction:column;gap:6px;padding:8px;background:#10141C;border:1px solid #18202C;border-radius:12px">'
-      + '<div style="display:flex;align-items:center;gap:6px">'
-      + '<select data-df-branch aria-label="Ветка чата" style="flex:1 1 auto;min-width:0;min-height:38px;padding:8px 10px;background:#161C26;color:#E9EFF8;border:1px solid #222C3A;border-radius:9px;font-size:12.5px">'
-      + branchOptions + '</select>'
-      + '<button type="button" data-df-newchat style="flex:0 0 auto;padding:9px 12px;font-size:12.5px;font-weight:650;color:#05122B;background:linear-gradient(180deg,#6E9BFF,#4C7DFF);border-radius:9px">+ Новый чат</button>'
+    const toolbar = '<div class="chat-toolbar" data-df-toolbar>'
+      + '<div class="chat-toolbar__row">'
+      + '<select class="chat-toolbar__branch" data-df-branch aria-label="Ветка чата">' + branchOptions + '</select>'
+      + '<button class="chat-toolbar__new" type="button" data-df-newchat>+ Новый чат</button>'
+      + '<button class="chat-toolbar__icon" type="button" data-df-pult aria-label="Пульт тонких настроек ИИ" title="Пульт тонких настроек ИИ">🎛</button>'
       + '</div>'
-      + '<div style="display:flex;flex-wrap:wrap;gap:8px;font:11px/1.4 ui-monospace,monospace;color:#6B788C">'
+      + '<div class="chat-toolbar__row chat-toolbar__row--mem">'
+      + '<button class="chat-toolbar__chip" type="button" data-df-memory="ARCHITECTURE.md">🧠 ARCHITECTURE.md</button>'
+      + '<button class="chat-toolbar__chip" type="button" data-df-memory="DEVLOG.md">📓 DEVLOG.md</button>'
+      + '<button class="chat-toolbar__chip" type="button" data-df-memory=".ai-rules.md">📌 .ai-rules.md</button>'
+      + '</div>'
+      + '<div class="chat-toolbar__stats">'
       + '<span>Чат: ' + numerate(stats.chat.chatTokens) + ' ток · ' + money(stats.chat.chatRub) + '</span>'
-      + '<span style="color:#8FA7C8">Режим «' + escapeHtml(meta.label) + '»: ' + numerate(stats.mode.tokens) + ' ток · ' + escapeHtml(stats.mode.rubText || money(stats.mode.rub)) + '</span>'
-      + '<span style="color:#FFB020">Всего по проекту: ' + escapeHtml(stats.project.rubText || money(stats.project.rub)) + '</span>'
+      + '<span class="chat-toolbar__mode">' + escapeHtml(meta.label) + ': ' + numerate(stats.mode.tokens)
+      + ' ток · ' + escapeHtml(stats.mode.rubText || money(stats.mode.rub)) + '</span>'
+      + '<span class="chat-toolbar__total">Всего по проекту: ' + escapeHtml(stats.project.rubText || money(stats.project.rub)) + '</span>'
       + '</div>'
       + '</div>';
 
@@ -865,11 +942,21 @@ export function renderChat(root, chat, options = {}) {
       ? messages.map((message) => {
         const isUser = message.role === 'user';
         const says = isUser ? 'Ты' : (message.meta && message.meta.model ? message.meta.model : 'ИИ');
-        const files = message.meta && Array.isArray(message.meta.files) && message.meta.files.length
-          ? '<div class="msg__files">' + message.meta.files.map((path) => '<code>' + escapeHtml(path) + '</code>').join(' ') + '</div>'
+        const metaObj = message.meta || {};
+        const fileList = Array.isArray(metaObj.files) ? metaObj.files : [];
+        const files = fileList.length
+          ? '<div class="msg__files">' + fileList.map((path) => '<code>' + escapeHtml(path) + '</code>').join(' ') + '</div>'
           : '';
-        const reasoning = message.meta && message.meta.reasoning
-          ? '<details class="spoiler" data-reasoning><summary>внутренние мысли</summary><pre>' + escapeHtml(message.meta.reasoning) + '</pre></details>'
+        const reasoning = metaObj.reasoning
+          ? '<details class="spoiler" data-reasoning><summary>внутренние мысли</summary><pre>' + escapeHtml(metaObj.reasoning) + '</pre></details>'
+          : '';
+        const techPlate = !isUser && channel === 'technician' && (fileList.length || metaObj.reasoningChars)
+          ? '<div class="tech-summary">'
+            + '<span>📦 Файлов в ответе: ' + fileList.length
+            + (fileList.length ? ' (' + escapeHtml(fileList.map((path) => path.split('/').pop()).join(', ')) + ')' : '')
+            + '</span>'
+            + '<span>Мыслей: ' + numerate(metaObj.reasoningChars || (metaObj.reasoning ? metaObj.reasoning.length : 0)) + ' симв.</span>'
+            + '</div>'
           : '';
         const tzButton = !isUser && channel === 'theorist'
           ? '<button class="ghost-btn" type="button" data-act="pass-tz" data-id="' + escapeHtml(message.id) + '">Передать ТЗ Технику ➔</button>'
@@ -882,18 +969,10 @@ export function renderChat(root, chat, options = {}) {
             + tzButton;
         return '<article class="msg msg--' + (isUser ? 'user' : 'ai') + ' msg--' + channel + '" data-msg="' + escapeHtml(message.id) + '">'
           + '<span class="msg__role">' + escapeHtml(says) + '</span>'
-          + '<div class="msg__bubble">' + formatMessageHtml(message.content) + files + reasoning + '</div>'
+          + '<div class="msg__bubble">' + formatMessageHtml(message.content) + techPlate + files + reasoning + '</div>'
           + '<div class="msg__actions">' + actions + '</div></article>';
       }).join('')
       : '<div class="feed-note">' + escapeHtml(meta.hint) + '</div>';
-
-    const progress = shell.progress && shell.progress.active
-      ? '<div data-df-progress style="display:flex;align-items:center;gap:8px;padding:10px 12px;background:rgba(91,140,255,.12);border:1px solid rgba(91,140,255,.4);border-radius:12px;font-size:12.5px;color:#CFE3FF">'
-        + '<span data-df-progress-spin style="display:inline-block;width:14px;height:14px;border:2px solid rgba(207,227,255,.25);border-top-color:#6E9BFF;border-radius:50%;animation:dfSpin .8s linear infinite"></span>'
-        + '<span data-df-progress-stage>⏳ ' + escapeHtml(shell.progress.stage || 'Работаю') + '…</span>'
-        + '<span data-df-progress-sec style="margin-left:auto;font:11px/1 ui-monospace,monospace;color:#9BA8BC">0с</span>'
-        + '</div>'
-      : '';
 
     const attachments = shell.attachments.length
       ? '<div class="chat-attach">' + shell.attachments.map((file) =>
@@ -901,7 +980,7 @@ export function renderChat(root, chat, options = {}) {
       ).join('') + '</div>'
       : '';
 
-    const preview = shell.preview.length
+    const preview = channel === 'technician' && shell.preview.length
       ? '<div class="chat-preview"><b>Предпросмотр изменений</b><div class="chat-preview__list">'
         + shell.preview.map((path) => '<code>' + escapeHtml(path) + '</code>').join(' ') + '</div>'
         + (shell.guard && shell.guard.status === 'warn'
@@ -918,30 +997,44 @@ export function renderChat(root, chat, options = {}) {
       + escapeHtml(route.source === 'channel' ? 'свой канал' : 'общий проект')
       + ' · ' + escapeHtml(route.model || 'модель не задана') + '</div>';
 
-    root.innerHTML = toolbar + body + progress + attachments + preview + footer;
+    const floats = '<div class="chat-float" data-df-float hidden>'
+      + '<button class="chat-float__btn" type="button" data-df-scroll="top" aria-label="В самый верх">↑</button>'
+      + '<button class="chat-float__btn" type="button" data-df-scroll="bottom" aria-label="В самый низ">↓</button>'
+      + '</div>';
 
-    const progressNode = root.querySelector('[data-df-progress]');
-    const secondsNode = root.querySelector('[data-df-progress-sec]');
-    if (progressNode && secondsNode) {
-      const startedAt = shell.progress.startedAt || Date.now();
-      const tick = () => {
-        if (!secondsNode.isConnected) return;
-        secondsNode.textContent = Math.max(0, Math.floor((Date.now() - startedAt) / 1000)) + 'с';
-      };
-      tick();
-      root.__dfProgressTimer = setInterval(tick, 300);
-    }
+    root.innerHTML = toolbar + body + attachments + preview + footer + floats;
+
+    if (statusHost) renderChatStatus(statusHost, chat);
+    updateFloats();
   };
 
-  const numerate = (value) => numFmt(value, 0);
-  const money = (value) => numFmt(value, 2) + ' ₽';
+  const updateFloats = () => {
+    const box = root.querySelector('[data-df-float]');
+    if (!box) return;
+    const long = root.scrollHeight > root.clientHeight + 240;
+    box.hidden = !long;
+  };
 
   if (!root.__dfChatBound) {
     root.__dfChatBound = true;
 
+    root.addEventListener('scroll', () => {
+      const box = root.querySelector('[data-df-float]');
+      if (!box) return;
+      const long = root.scrollHeight > root.clientHeight + 240;
+      box.hidden = !long;
+    }, { passive: true });
+
     root.addEventListener('click', async (event) => {
       const target = event.target;
       if (!target || !target.closest) return;
+
+      const scrollBtn = target.closest('[data-df-scroll]');
+      if (scrollBtn) {
+        const where = scrollBtn.getAttribute('data-df-scroll');
+        root.scrollTo({ top: where === 'top' ? 0 : root.scrollHeight, behavior: 'smooth' });
+        return;
+      }
 
       const detachBtn = target.closest('[data-detach]');
       if (detachBtn) {
@@ -950,9 +1043,21 @@ export function renderChat(root, chat, options = {}) {
         return;
       }
 
-      const newChatBtn = target.closest('[data-df-newchat]');
-      if (newChatBtn) {
+      if (target.closest('[data-df-newchat]')) {
         openNewChatDialog(chat, dialogs, onNotice, draw);
+        return;
+      }
+
+      if (target.closest('[data-df-pult]')) {
+        document.dispatchEvent(new CustomEvent('df:action', { detail: { action: 'pult' } }));
+        return;
+      }
+
+      const memBtn = target.closest('[data-df-memory]');
+      if (memBtn) {
+        const file = memBtn.getAttribute('data-df-memory');
+        if (typeof onOpenMemory === 'function') onOpenMemory(file);
+        else document.dispatchEvent(new CustomEvent('df:action', { detail: { action: 'memory', file } }));
         return;
       }
 
@@ -1017,10 +1122,9 @@ export function renderChat(root, chat, options = {}) {
     root.addEventListener('change', async (event) => {
       const target = event.target;
       if (!target || !target.getAttribute) return;
-      const branchId = target.getAttribute('data-df-branch') !== null ? target.value : null;
-      if (branchId === null) return;
+      if (target.getAttribute('data-df-branch') === null) return;
       try {
-        await chat.switchBranch(chat.getState().room, branchId);
+        await chat.switchBranch(chat.getState().room, target.value);
         draw();
       } catch (error) {
         onNotice(String((error && error.message) || error), 'error');
@@ -1039,14 +1143,14 @@ function openNewChatDialog(chat, dialogs, onNotice, redraw) {
   const body = '<p class="modal-text">Новая независимая ветка в режиме «' + escapeHtml(label) + '».</p>'
     + '<div style="display:flex;flex-direction:column;gap:10px">'
     + '<div class="panel" style="padding:10px;background:#161C26;border:1px solid #222C3A;border-radius:10px">'
-    + '<b style="font-size:13px">1. С чистого листа</b>'
-    + '<p class="panel__hint" style="margin:0">Пустая ветка без старой переписки. Помощник опирается только на ARCHITECTURE.md, DEVLOG.md и .ai-rules.md.</p>'
-    + '<button class="web-btn send-btn" type="button" data-newchat-mode="clean" style="margin-top:6px">Создать пустую ветку</button>'
+    + '<b style="font-size:13px">1. С чистого листа (только по .md памяти)</b>'
+    + '<p class="panel__hint" style="margin:0">Пустая ветка без старой переписки: помощник опирается только на ARCHITECTURE.md, DEVLOG.md и .ai-rules.md.</p>'
+    + '<button class="send-btn" type="button" data-newchat-mode="clean" style="margin-top:8px">Создать пустую ветку</button>'
     + '</div>'
     + '<div class="panel" style="padding:10px;background:#161C26;border:1px solid #222C3A;border-radius:10px">'
     + '<b style="font-size:13px">2. С переносом выжимки итогов</b>'
     + '<p class="panel__hint" style="margin:0">Один микро-запрос сожмёт прошлый диалог в 4–5 строк принятых решений и положит их стартовой заметкой нового чата.</p>'
-    + '<div style="display:flex;gap:6px;flex-wrap:wrap;margin-top:6px">'
+    + '<div style="display:flex;gap:6px;flex-wrap:wrap;margin-top:8px">'
     + '<button class="ghost-btn" type="button" data-newchat-mode="summary">С выжимкой</button>'
     + '<button class="ghost-btn" type="button" data-newchat-mode="summary-devlog">С выжимкой + DEVLOG.md</button>'
     + '</div></div></div>';
@@ -1068,9 +1172,7 @@ function openNewChatDialog(chat, dialogs, onNotice, redraw) {
         writeDevlog: mode === 'summary-devlog'
       });
       dialogs.closeModal();
-      onNotice(result.mode === 'summary'
-        ? 'Новый чат с выжимкой создан'
-        : 'Новый чистый чат создан', 'ok');
+      onNotice(result.mode === 'summary' ? 'Новый чат с выжимкой создан' : 'Новый чистый чат создан', 'ok');
       redraw();
     } catch (error) {
       onNotice(String((error && error.message) || error), 'error');
@@ -1079,3 +1181,5 @@ function openNewChatDialog(chat, dialogs, onNotice, redraw) {
     }
   });
 }
+
+export { countLines, filesSummary };
