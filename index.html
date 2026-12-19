@@ -562,18 +562,7 @@
   <script type="module">
     /* Проверка загрузки инфраструктурных модулей этапа 1. */
 <script type="module" src="./app.js"></script>
-
-    
-    window.DF_CORE = { db, net };
-    window.DF_CORE_VERSION = 'stage-1';
-
-    if (typeof window.DFUI === 'object' && window.DFUI) {
-      window.DFUI.setSubtitle('инфраструктура готова');
-    }
-
-    document.dispatchEvent(new CustomEvent('df:core-ready', {
-      detail: { db: Object.keys(db).length, net: Object.keys(net).length }
-    }));
+  
   </script>
 </body>
 </html>
